@@ -1,0 +1,58 @@
+-- Microbenchmarks for siglua. Run: siglua_run bench/bench.lua
+local clock = os.clock
+local NCH = 100
+
+-- pre-built inputs: 64 scalars and 64 arrays of NCH values (cycled)
+local scal, arrs = {}, {}
+for i = 1, 64 do
+  scal[i] = math.sin(i * 0.37) + 0.1 * (i % 5)
+  local a = {}
+  for c = 1, NCH do a[c] = math.sin(i * 0.37 + c) + 0.1 * ((i + c) % 5) end
+  arrs[i] = a
+end
+
+-- name, constructor, pushes for scalar (array uses a tenth, heavy ones are passed smaller)
+local cases = {
+  {"stats",            function() return sig.stats() end, 200000},
+  {"mstats n=64",      function() return sig.mstats{n = 64} end, 200000},
+  {"ewma",             function() return sig.ewma{alpha = 0.1} end, 200000},
+  {"butter lp o4",     function() return sig.butter{type = "lp", order = 4, fc = 10, fs = 100} end, 200000},
+  {"fir n=63",         function() return sig.fir{type = "lp", n = 63, fc = 10, fs = 100} end, 200000},
+  {"median n=31",      function() return sig.median{n = 31} end, 100000},
+  {"savgol n=21",      function() return sig.savgol{n = 21, order = 2} end, 200000},
+  {"schmitt",          function() return sig.schmitt{lo = -0.3, hi = 0.3} end, 200000},
+  {"stft 1024/256",    function() return sig.stft{n = 1024, hop = 256} end, 100000, true},
+  {"welch n=1024",     function() return sig.welch{n = 1024} end, 100000, true},
+}
+
+local function run(ctor, inputs, N, frames)
+  local obj, k, nf = ctor(), #inputs, 0
+  for i = 1, 200 do obj:push(inputs[i % k + 1]) end -- warm up
+  local t0 = clock()
+  for i = 1, N do
+    if obj:push(inputs[i % k + 1]) ~= nil and frames then nf = nf + 1 end
+  end
+  return (clock() - t0) * 1e9 / N, (clock() - t0) * 1e9 / math.max(nf, 1)
+end
+
+print(string.format("%-16s %8s %12s %16s %12s", "name", "channels", "ns/push", "ns/chan-sample", "ns/frame"))
+for _, c in ipairs(cases) do
+  for _, ch in ipairs{1, NCH} do
+    local inputs = (ch == 1) and scal or arrs
+    local N = (ch == 1) and c[3] or c[3] // 10
+    local per, perframe = run(c[2], inputs, N, c[4])
+    print(string.format("%-16s %8d %12.0f %16.1f %12s", c[1], ch, per, per / ch,
+      c[4] and string.format("%.0f", perframe) or "-"))
+  end
+end
+
+print()
+for _, n in ipairs{1024, 1000} do
+  local re = {}
+  for i = 1, n do re[i] = math.sin(i * 0.1) end
+  local reps = 500
+  sig.fft(re)
+  local t0 = clock()
+  for _ = 1, reps do sig.fft(re) end
+  print(string.format("sig.fft n=%d: %.1f us/call", n, (clock() - t0) * 1e6 / reps))
+end

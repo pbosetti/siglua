@@ -1,0 +1,80 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index e8e86b9..c71527b 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -107,7 +107,7 @@ file(READ ${_logo} _logo_hex HEX)
+ string(REGEX REPLACE "(..)" "0x\\1," _logo_hex "${_logo_hex}")
+ file(CONFIGURE OUTPUT generated/ui/mads_logo.inc CONTENT "${_logo_hex}")
+ target_link_libraries(mads_dash_ui PUBLIC mads_dash_core dash_imgui)
+-target_link_libraries(mads_dash_ui PRIVATE dash_lua)
++target_link_libraries(mads_dash_ui PRIVATE dash_lua siglua_lua)
+ # Default scripts folder, where the example scripts are installed. At runtime
+ # the prefix comes from the executable's location (net::prefix_path), as
+ # installers are relocated; this build-time path is only the fallback for
+diff --git a/cmake/Dependencies.cmake b/cmake/Dependencies.cmake
+index 1f9cd51..86ea63c 100644
+--- a/cmake/Dependencies.cmake
++++ b/cmake/Dependencies.cmake
+@@ -157,6 +157,13 @@ target_compile_definitions(dash_hdf5 INTERFACE H5_BUILT_AS_STATIC_LIB)
+ file(GLOB _lua_sources ${mads_dash_lua_SOURCE_DIR}/*.c)
+ list(FILTER _lua_sources EXCLUDE REGEX "/(lua|luac|onelua|ltests)\\.c$")
+ add_library(dash_lua STATIC ${_lua_sources})
++# siglua: signal processing for scripts (global `sig`), bound to dash_lua
++FetchContent_Declare(mads_dash_siglua
++  GIT_REPOSITORY https://github.com/pbosetti/siglua.git
++  GIT_TAG main
++  GIT_SHALLOW TRUE)
++set(SIGLUA_LUA_TARGET dash_lua)
++FetchContent_MakeAvailable(mads_dash_siglua)
+ set_target_properties(dash_lua PROPERTIES LINKER_LANGUAGE C)
+ target_include_directories(dash_lua SYSTEM PUBLIC ${mads_dash_lua_SOURCE_DIR})
+ if(UNIX) # POSIX only, no dlopen: scripts never load C modules
+diff --git a/src/script/script_host.cpp b/src/script/script_host.cpp
+index 700af07..5bab471 100644
+--- a/src/script/script_host.cpp
++++ b/src/script/script_host.cpp
+@@ -10,6 +10,7 @@ extern "C" {
+ #include "lua.h"
+ #include "lualib.h"
+ }
++#include <siglua/siglua.h>
+ 
+ #include <algorithm>
+ #include <chrono>
+@@ -400,6 +401,8 @@ void open_libs(lua_State *L) {
+       (lua_pushvalue(L, -2), lua_pcall(L, 1, 0, 0)))
+     lua_pop(L, 1); // cannot fail (tested); without it `dash` lacks those
+   lua_setglobal(L, "dash");
++  luaL_requiref(L, "sig", luaopen_siglua, 1);
++  lua_pop(L, 1);
+ }
+ 
+ // Compiles and runs the chunk, reads `accepts`; returns an error or "".
+diff --git a/tests/test_script_host.cpp b/tests/test_script_host.cpp
+index 995f1a6..8a7bc10 100644
+--- a/tests/test_script_host.cpp
++++ b/tests/test_script_host.cpp
+@@ -649,3 +649,23 @@ TEST_CASE("load_script_folders always lists the default folder first") {
+   set(saved);
+   fs::remove_all(tmp);
+ }
++
++TEST_CASE("sig library (siglua)") {
++  auto h = host_with("s", "local f = sig.butter{fc = 1, fs = 100, order = 4}\n"
++                          "local st = sig.stats()\n"
++                          "function process(x, t)\n"
++                          "  st:push(x)\n"
++                          "  return {lp = f:push(x), mean = st:mean(), "
++                          "v = f:push({x, x})}\n"
++                          "end");
++  std::vector<Message> out;
++  for (int i = 0; i < 5; ++i)
++    out = run(h, {{"x", 3.0}});
++  REQUIRE(out.size() == 1);
++  CHECK(out[0].payload["lp"].get<double>() == doctest::Approx(3.0));
++  CHECK(out[0].payload["mean"].get<double>() == doctest::Approx(3.0));
++  CHECK(out[0].payload["v"].size() == 2);
++  auto bad = host_with("b", "function process(x) sig.butter{fs = 100} end");
++  run(bad, {{"x", 1}});
++  CHECK(bad.bindings()[0].error.find("fc") != std::string::npos);
++}
