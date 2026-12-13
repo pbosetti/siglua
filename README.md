@@ -30,36 +30,6 @@ cmake -S . -B build -G Ninja && cmake --build build && ctest --test-dir build
 | `siglua_run` | test host: `siglua_run file.lua` (global `sig`, standard libs open) |
 | `siglua_tests` | unit tests |
 
-## Using it in the MADS dashboard
-
-`integration/mads_dashboard.patch` applies all of this to mads_dashboard (`git apply`), with a unit test for `sig` in `tests/test_script_host.cpp`. It was checked against dashboard commit b78f600, building with `-DFETCHCONTENT_SOURCE_DIR_MADS_DASH_SIGLUA=<path to siglua>`.
-
-In `cmake/Dependencies.cmake`:
-
-```cmake
-FetchContent_Declare(siglua GIT_REPOSITORY <siglua repository URL> GIT_TAG main)
-set(SIGLUA_LUA_TARGET dash_lua)
-FetchContent_MakeAvailable(siglua)
-```
-
-Link `siglua_lua` to `mads_dash_ui`. In `src/script/script_host.cpp`, add
-`#include <siglua/siglua.h>` and, in `open_libs`:
-
-```cpp
-luaL_requiref(L, "sig", luaopen_siglua, 1);
-lua_pop(L, 1);
-```
-
-Scripts then use the global `sig`. Ready-made scripts are in `examples/`
-(each says which field to run it on and which view to use):
-
-| Script | Does |
-|--------|------|
-| `butter_drift.lua` | 4th-order Butterworth low-pass plus drift detector |
-| `waterfall.lua` | STFT spectrogram rows for a Heatmap |
-| `vibration.lua` | norm, moving RMS, peak frequency, CUSUM alarm |
-| `events.lua` | zero-crossing frequency, peaks, Schmitt state |
-
 In a stock Lua 5.4: `local sig = require "siglua"` (put `siglua.so` on `package.cpath`).
 
 ## Conventions
