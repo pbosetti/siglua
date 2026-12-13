@@ -3,3 +3,7 @@ build/
 compile_commands.json
 
 .DS_Store
+docs/_site/
+docs/.quarto/
+docs/_gen/
+docs/_data/

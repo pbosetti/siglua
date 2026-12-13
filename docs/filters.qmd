@@ -1,0 +1,345 @@
+---
+title: "Filters"
+description: "Lowpass, Butterworth, notch, FIR, Savitzky-Golay, median, Hampel, derivative and integral"
+---
+
+Filters turn a stream of samples into another stream, one sample in, one sample out. IIR filters
+(`lowpass`, `butter`, `notch`, `sos`) are cheap and have a short memory but a non-linear phase. FIR filters
+(`fir`, `savgol`) have an exactly known delay and a symmetric impulse response. Nonlinear filters
+(`median`, `hampel`) remove spikes that linear filters would only smear. `deriv` and `integ` use the
+timestamps, so they work with irregular sampling.
+
+All filters follow the common conventions: `push(x [, t])` accepts a number, an array (one channel per element)
+or a matrix, and returns the same shape (see [channels](concepts.qmd#channels)). `t` is only used by the
+time-aware objects (`lowpass`, `highpass`, `deriv`, `integ`); everywhere else it is ignored, and the filter
+assumes a regular sample rate `fs` ([time](concepts.qmd#time)). Every object has `reset()`, which restores the
+state it had at construction. Invalid options raise a Lua error ([errors](concepts.qmd#errors)).
+
+| Constructor | Purpose |
+|---|---|
+| [`sig.lowpass`](#sig-lowpass), [`sig.highpass`](#sig-lowpass) | First order filters, exact for irregular sampling |
+| [`sig.butter`](#sig-butter) | Butterworth lowpass, highpass, bandpass, bandstop of order 1 to 16 |
+| [`sig.notch`](#sig-notch) | Narrow band rejection (mains hum) |
+| [`sig.sos`](#sig-sos) | IIR filter from your own biquad coefficients |
+| [`sig.fir`](#sig-fir), [`sig.fir_design`](#sig-fir) | FIR filter from taps or windowed-sinc design |
+| [`sig.savgol`](#sig-savgol) | Savitzky-Golay smoothing and derivatives |
+| [`sig.median`](#sig-median), [`sig.hampel`](#sig-median) | Spike removal |
+| [`sig.deriv`](#sig-deriv), [`sig.integ`](#sig-deriv) | Time derivative and trapezoidal integral |
+
+## `sig.lowpass()` and `sig.highpass()` {#sig-lowpass}
+
+A first order RC filter. For a sample taken `dt` seconds after the previous one,
+
+$$y_n = y_{n-1} + a\,(x_n - y_{n-1}), \qquad a = 1 - e^{-\Delta t/\tau}, \qquad \tau = \frac{1}{2\pi f_c}.$$
+
+This is the exact discretisation of the RC differential equation for an input held constant between samples,
+so the response is right for any spacing of the samples, not only for a regular one. `highpass` returns
+$x_n - y_n$. The first sample initialises the state ($y_0 = x_0$), so there is no start-up transient: the
+lowpass outputs the first sample and the highpass outputs 0.
+
+**Options**
+
+| Option | Default | Meaning |
+|---|---|---|
+| `fc` | required (unless `tau`) | Cutoff frequency in Hz (-3 dB point) |
+| `tau` | none | Time constant in seconds; replaces `fc` when both are given |
+| `fs` | 1 | Sample rate in Hz, used for the step $1/f_s$ when `push` gets no `t` |
+
+**`push(x [, t])`** returns the filtered sample. `t` (number or ISO string) is the time of the sample; without it
+the clock advances by `1/fs`. A step with `dt <= 0` leaves the state unchanged.
+
+**Methods:** `push`, `reset`. No getters.
+
+{{< include _gen/filters/lowpass_irregular.md >}}
+
+::: {.callout-note}
+The cost is one `exp` per sample when `t` is used. With `fs` and no `t` the step is constant, but the
+coefficient is still recomputed, which is negligible next to the Lua call.
+:::
+
+## `sig.butter()` {#sig-butter}
+
+A Butterworth filter (maximally flat magnitude in the pass band) designed by the bilinear transform with
+frequency prewarping, so that the -3 dB point falls exactly on `fc` at any ratio `fc/fs`. It is implemented as a
+cascade of second order sections (biquads) in transposed direct form II, which stays numerically stable up to
+order 16. An odd order has one first order section. A bandpass or bandstop of `order` $n$ has $2n$ poles
+(`order` biquads). The gain is normalised to 1 at DC (lowpass, bandstop), at Nyquist (highpass) or at the
+centre of the band (bandpass).
+
+**Steady-state initialisation.** The first sample sets the internal state to what it would be after an
+infinite constant input equal to that sample. A signal with a large offset therefore produces no transient
+(for a highpass or bandpass the output starts at 0).
+
+**Options**
+
+| Option | Default | Meaning |
+|---|---|---|
+| `type` | `"lp"` | `"lp"`, `"hp"`, `"bp"`, `"bs"`, or `"lowpass"`, `"highpass"`, `"bandpass"`, `"bandstop"` |
+| `order` | 2 | Integer 1 to 16 |
+| `fc` | required | Cutoff in Hz: a number for lp and hp, `{f1, f2}` for bp and bs. Needs `0 < fc < fs/2` |
+| `fs` | required | Sample rate in Hz |
+
+**Methods**
+
+| Method | Returns |
+|---|---|
+| `push(x)` | Filtered sample (`t` is ignored) |
+| `sos()` | Array of sections `{b0, b1, b2, 1, a1, a2}`, usable with [`sig.sos`](#sig-sos) or in scipy / MATLAB |
+| `response(f [, fs])` | Magnitude (linear) and phase (rad) at `f` Hz, for sample rate `fs` (default: the filter's own) |
+| `reset()` | Back to the uninitialised state |
+
+{{< include _gen/filters/butter_noisy.md >}}
+
+```{ojs}
+//| echo: false
+butter_noisy = FileAttachment("_data/filters/butter_noisy.csv").csv({typed: true})
+Plot.plot({
+  height: 280, grid: true, color: {legend: true},
+  x: {label: "t (s)"}, y: {label: null},
+  marks: [
+    Plot.line(butter_noisy.flatMap(d => ["raw", "lp", "clean"].map(k => ({t: d.t, series: k, v: d[k]}))),
+              {x: "t", y: "v", stroke: "series"})
+  ]
+})
+```
+
+The output lags the clean sine: a causal filter always delays (see [delay versus smoothness](#delay)).
+A start with a large offset shows the initialisation:
+
+{{< include _gen/filters/butter_offset.md >}}
+
+`response()` evaluates the transfer function on the unit circle, so you can design on the bench and plot the
+result without any signal. The plot below is `20 log10(magnitude)` against frequency for orders 1, 2, 4 and 8
+at `fc = 5` Hz: all curves cross -3 dB at the cutoff, and the roll-off steepens by about 6 dB per octave per order.
+
+{{< include _gen/filters/butter_response.md >}}
+
+```{ojs}
+//| echo: false
+butter_response = FileAttachment("_data/filters/butter_response.csv").csv({typed: true})
+Plot.plot({
+  height: 300, grid: true, color: {legend: true},
+  x: {type: "log", label: "f (Hz)"}, y: {label: "gain (dB)", domain: [-60, 3]},
+  marks: [
+    Plot.ruleY([-3]),
+    Plot.line(butter_response.flatMap(d => ["order1", "order2", "order4", "order8"].map(k => ({f: d.f, series: k, v: d[k]}))),
+              {x: "f", y: "v", stroke: "series"})
+  ]
+})
+```
+
+::: {.callout-tip}
+A high order with a low `fc/fs` is where biquads matter: an order 8 filter at `fc = fs/1000` is still stable
+because each section only has one pole pair. Do not design it as one big polynomial yourself.
+:::
+
+## `sig.notch()` {#sig-notch}
+
+A second order notch from the RBJ audio-EQ cookbook: zero gain at `f0`, unit gain at DC and at Nyquist. The
+returned object is the same kind as `butter` (methods `push`, `sos`, `response`, `reset`; steady-state
+initialisation on the first sample).
+
+| Option | Default | Meaning |
+|---|---|---|
+| `f0` | required | Centre frequency in Hz, `0 < f0 < fs/2` |
+| `q` | 30 | Quality factor; the -3 dB width is about `f0/q` (1.7 Hz at 50 Hz). Larger is narrower and rings longer |
+| `fs` | required | Sample rate in Hz |
+
+{{< include _gen/filters/notch_hum.md >}}
+
+```{ojs}
+//| echo: false
+notch_hum = FileAttachment("_data/filters/notch_hum.csv").csv({typed: true})
+Plot.plot({
+  height: 260, grid: true, color: {legend: true},
+  x: {label: "t (s)"}, y: {label: null},
+  marks: [
+    Plot.line(notch_hum.filter(d => d.t < 0.6).flatMap(d => ["raw", "notch"].map(k => ({t: d.t, series: k, v: d[k]}))),
+              {x: "t", y: "v", stroke: "series"})
+  ]
+})
+```
+
+The notch has to be placed at the actual mains frequency. If the mains drifts, the gain a fraction of a hertz away is
+no longer zero for `q = 30` (49 Hz still passes 78 %); lower `q` to widen it, at the price of distorting nearby frequencies.
+Remove the 100 Hz harmonic with a second `sig.notch` in series.
+
+## `sig.sos()` {#sig-sos}
+
+An IIR filter from your own biquad sections, `sig.sos{{b0, b1, b2, a0, a1, a2}, ...}`. Each section is divided
+by its `a0` (which must not be 0) and the sections are applied in order, with the same steady-state
+initialisation as `butter`. This is the way to port a design made in scipy (`output="sos"`) or MATLAB
+(`zp2sos`, `tf2sos`): paste the rows.
+
+| Method | Returns |
+|---|---|
+| `push(x)` | Filtered sample |
+| `sos()` | Normalised sections |
+| `response(f, fs)` | Magnitude and phase. `fs` is required here: this object does not know the sample rate |
+| `reset()` | Back to the uninitialised state |
+
+{{< include _gen/filters/sos_custom.md >}}
+
+If a section has a pole at $z = 1$ (an integrator) there is no steady state, and that section and the following
+ones start from rest.
+
+## `sig.fir()` and `sig.fir_design()` {#sig-fir}
+
+A finite impulse response filter $y_n = \sum_{k=0}^{N-1} h_k\, x_{n-k}$. **`taps[1]` multiplies the newest
+sample**, `taps[2]` the one before. Symmetric taps (all the designs here) give exactly linear phase, i.e. a pure
+delay of $(N-1)/2$ samples at every frequency. The history is pre-filled with the first sample, so a constant
+input gives (gain at DC) times that constant from the start.
+
+`sig.fir{taps = {...}}` uses your taps. `sig.fir{type=, n=, fc=, fs=, window=}` designs them with the
+windowed-sinc method: an ideal brick-wall impulse response multiplied by a symmetric window, then scaled to
+unit gain in the pass band (DC for lp and bs, Nyquist for hp, band centre for bp). `sig.fir_design` takes the
+same design options and returns only the array of taps.
+
+| Option | Default | Meaning |
+|---|---|---|
+| `taps` | none | Array of coefficients (then the design options are not used) |
+| `type` | `"lp"` | `"lp"`, `"hp"`, `"bp"`, `"bs"` (or the long names) |
+| `n` | required | Number of taps; must be odd for `"hp"` and `"bs"` |
+| `fc` | required | Cutoff in Hz, or `{f1, f2}` for bp and bs; `0 < fc < fs/2` |
+| `fs` | required | Sample rate in Hz |
+| `window` | `"hamming"` | `"rect"`, `"hann"`, `"hamming"`, `"blackman"`, `"flattop"` |
+
+| Method | Returns |
+|---|---|
+| `push(x)` | Filtered sample |
+| `taps()` | Array of taps (`sig.fir` and `sig.savgol` objects) |
+| `reset()` | Pre-fill again with the next first sample |
+
+{{< include _gen/filters/fir_basic.md >}}
+
+The transition band narrows as `n` grows (roughly $\propto f_s/N$), and the delay grows with it. Windows trade
+the width of the transition band for stop band attenuation: `rect` is the sharpest but rings, `blackman` and
+`flattop` are the cleanest. The cost per sample is $N$ multiply-adds.
+
+## `sig.savgol()` {#sig-savgol}
+
+Savitzky-Golay filter: at each sample, fit a polynomial of degree `order` by least squares to the last `n`
+samples and output the value (`deriv = 0`) or the `deriv`-th derivative of the fit, in units per second. The
+result is an FIR filter, so you also get `taps()`. Compared with a moving average, it keeps peaks and
+curvature, and it is the standard way of getting a smooth derivative of noisy data.
+
+| Option | Default | Meaning |
+|---|---|---|
+| `n` | required | Window length in samples; use an odd number for `at = "center"` |
+| `order` | 2 | Polynomial degree, `0 <= deriv <= order < n` |
+| `deriv` | 0 | 0 smoothing, 1 first derivative, 2 second derivative, ... |
+| `fs` | 1 | Sample rate in Hz, used to scale the derivatives (the step is assumed constant) |
+| `at` | `"center"` | `"center"`: evaluate at the middle of the window, a delay of $(n-1)/2$ samples. `"end"`: evaluate at the newest sample: no delay, but noisier because it extrapolates |
+
+Methods: `push(x)`, `taps()`, `reset()`. As for `fir`, the history is pre-filled with the first sample, so the
+derivative of a constant starts at 0.
+
+{{< include _gen/filters/savgol_deriv.md >}}
+
+```{ojs}
+//| echo: false
+savgol_deriv = FileAttachment("_data/filters/savgol_deriv.csv").csv({typed: true})
+Plot.plot({
+  height: 280, grid: true, color: {legend: true},
+  x: {label: "t (s) (center outputs plotted at the sample they refer to)"}, y: {label: "d/dt"},
+  marks: [
+    Plot.line(savgol_deriv.flatMap(d => ["deriv", "savgol", "truth"].map(k => ({t: d.t, series: k, v: d[k]}))),
+              {x: "t", y: "v", stroke: "series"})
+  ]
+})
+```
+
+The plain difference `sig.deriv` amplifies noise by $f_s$, so even 1 % noise buries the signal; the Savitzky-Golay
+derivative is about 15 times closer to the truth here. The price is the delay of 10 samples, which the plot
+removes by shifting the time axis. Use `at = "end"` if you cannot afford the delay.
+
+## `sig.median()` and `sig.hampel()` {#sig-median}
+
+**`sig.median{n}`** outputs the median of the last `n` samples (fewer while the window fills). A spike shorter than
+`n/2` samples never reaches the output, and edges are kept sharp. But it also alters clean samples slightly
+(it clips peaks and flattens ramps).
+
+**`sig.hampel{n, k = 3}`** is selective: it replaces a sample by the window median only when
+$|x - \mathrm{med}| > k \cdot 1.4826 \cdot \mathrm{MAD}$ (the MAD scaled to estimate a Gaussian sigma), and
+otherwise passes the sample unchanged. The window is causal and ends at the current sample, so there is no delay
+for the clean samples, but a spike is judged using the past only.
+
+| Option | Default | Meaning |
+|---|---|---|
+| `n` | required | Window length in samples (>= 1) |
+| `k` | 3 (hampel) | Threshold in robust standard deviations (> 0) |
+
+| Method | Returns |
+|---|---|
+| `push(x)` | Filtered sample |
+| `outliers()` | `hampel` only: number of samples replaced so far |
+| `reset()` | Empty the window and the counter |
+
+{{< include _gen/filters/spikes.md >}}
+
+```{ojs}
+//| echo: false
+spikes = FileAttachment("_data/filters/spikes.csv").csv({typed: true})
+Plot.plot({
+  height: 280, grid: true, color: {legend: true},
+  x: {label: "sample"}, y: {label: null},
+  marks: [
+    Plot.line(spikes.flatMap(d => ["raw", "median", "hampel"].map(k => ({i: d.i, series: k, v: d[k]}))),
+              {x: "i", y: "v", stroke: "series"})
+  ]
+})
+```
+
+On a smooth signal the MAD of the window is tiny, so the threshold is tight and the Hampel filter also flags a few
+clean samples (here 13 replacements for 5 spikes); the replaced value is the window median, which differs from the
+sample only by the noise. Raise `k` or `n` if the count matters. The cost is a sort of `n` values per sample.
+
+## `sig.deriv()` and `sig.integ()` {#sig-deriv}
+
+Time-aware calculus on the samples. With `t` given they use the real interval $\Delta t$ between samples; without
+it, $1/f_s$.
+
+$$\dot x_n = \frac{x_n - x_{n-1}}{\Delta t}, \qquad I_n = I_{n-1} + \tfrac12 (x_n + x_{n-1})\,\Delta t, \quad I_0 = 0.$$
+
+`deriv` returns 0 at the first sample and holds its previous value when $\Delta t \le 0$ (a repeated timestamp).
+`integ` starts at 0 and adds nothing when $\Delta t \le 0$. `t` can be a number in seconds or an ISO 8601 string,
+which is useful when the samples come with the time they were logged ([time](concepts.qmd#time)).
+
+| Option | Default | Meaning |
+|---|---|---|
+| `fs` | 1 | Sample rate in Hz used when `push` gets no `t` |
+
+Methods: `push(x [, t])`, `reset()`.
+
+{{< include _gen/filters/integ_accel.md >}}
+
+The trapezoid is exact for a linear `x`, as here (velocity 0.4, 1, 2 m/s; position $t^2$). It accumulates the
+errors of the signal: integrating a measured acceleration drifts with any bias, so high-pass the result
+(`sig.highpass`) or reset it at known rest points.
+
+## Choosing a filter {#choosing}
+
+| Need | Use | Delay | Notes |
+|---|---|---|---|
+| Smooth a slow channel, irregular timestamps | `lowpass{tau}` | about `tau` | One state, exact for any `dt` |
+| Remove DC / slow drift | `highpass{fc}` | none | First order, gentle |
+| Sharper cut-off, regular sampling | `butter{order 2-4}` | non-linear phase, about $1/(2\pi f_c)$ at low f | Best default for IIR |
+| Select a band | `butter{type="bp"}` | as above | `2*order` poles |
+| Reject mains hum | `notch{f0, q}` | small | Match `f0` exactly |
+| Port a design from scipy / MATLAB | `sos{...}` | as designed | Paste the sos rows |
+| Linear phase, known delay | `fir{...}` | exactly $(n-1)/2$ samples | Costs $n$ multiplies per sample |
+| Smooth and differentiate noisy data | `savgol{deriv}` | $(n-1)/2$ or 0 (`at = "end"`) | Keeps peaks better than a mean |
+| Isolated spikes, keep the rest | `hampel{n, k}` | none | Counter `outliers()` |
+| Remove bursts, even long ones | `median{n}` | about $n/2$ | Alters clean samples |
+| Rate of change | `deriv`, or `savgol{deriv=1}` if noisy | 1 sample / $(n-1)/2$ | `deriv` amplifies noise |
+| Accumulate | `integ` | none | Trapezoid; drifts with bias |
+
+### Delay versus smoothness {#delay}
+
+Every causal filter pays for smoothing with delay: the more noise it removes, the longer it must look back.
+A linear-phase FIR or a centred Savitzky-Golay filter has a constant delay of $(n-1)/2$ samples, that can be
+subtracted from the time axis. IIR filters delay low frequencies by roughly $1/(2\pi f_c)$ and distort
+the shape of a pulse near the cutoff; a higher order is sharper but rings more. If you need no delay, either
+use `savgol{at = "end"}` and accept the noise, or move the filtering to a non-realtime step. Hampel and median filters
+keep the edges of a signal and are the right first stage before any linear smoothing, because a linear filter
+spreads a spike over its whole impulse response.

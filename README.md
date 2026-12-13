@@ -19,8 +19,9 @@ cmake -S . -B build -G Ninja && cmake --build build && ctest --test-dir build
 | Option | Default | Meaning |
 |--------|---------|---------|
 | `SIGLUA_BUILD_TESTS` | ON at top level | Build `siglua_tests` |
-| `SIGLUA_BUILD_MODULE` | ON at top level, never on Windows | Build `siglua.so` for `require "siglua"` in a stock Lua 5.4 |
+| `SIGLUA_BUILD_MODULE` | ON at top level, never on Windows | Build `siglua.so` for `require "siglua"` in a stock Lua 5.4 or 5.5 |
 | `SIGLUA_LUA_TARGET` | empty | An existing Lua 5.4 library target to bind to (e.g. the dashboard's `dash_lua`). Empty: fetch Lua 5.4.7 |
+| `SIGLUA_MODULE_LUA_INCLUDE` | empty | Headers of the Lua that will load `siglua.so`, e.g. `/opt/homebrew/include/lua5.5` for a Homebrew Lua 5.5 (the module must match its interpreter's version). Empty: the bound Lua's (5.4.7) |
 
 | Target | What |
 |--------|------|

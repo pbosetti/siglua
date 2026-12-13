@@ -1,0 +1,51 @@
+project:
+  type: website
+  output-dir: _site
+  pre-render: _tools/pre-render.sh
+  resources:
+    - "_data/**/*.csv"
+
+website:
+  title: "siglua"
+  description: "Realtime signal processing for Lua 5.4, with a C++ core"
+  site-url: https://pbosetti.github.io/siglua/
+  repo-url: https://github.com/pbosetti/siglua
+  repo-subdir: docs
+  repo-actions: [source, issue]
+  page-navigation: true
+  navbar:
+    left:
+      - href: index.qmd
+        text: Home
+      - href: concepts.qmd
+        text: Concepts
+      - text: Reference
+        menu:
+          - href: statistics.qmd
+            text: Running statistics
+          - href: filters.qmd
+            text: Filters
+          - href: spectral.qmd
+            text: Spectral analysis
+          - href: events.qmd
+            text: Events, time and vectors
+      - href: dashboard.qmd
+        text: MADS dashboard
+    right:
+      - icon: github
+        href: https://github.com/pbosetti/siglua
+  page-footer:
+    left: "siglua, realtime signal processing for Lua"
+    right: "Built with [Quarto](https://quarto.org)"
+
+format:
+  html:
+    theme:
+      light: [cosmo, styles.scss]
+      dark: [darkly, styles.scss]
+    toc: true
+    toc-depth: 3
+    toc-expand: 2
+    code-copy: true
+    highlight-style: github
+    anchor-sections: true

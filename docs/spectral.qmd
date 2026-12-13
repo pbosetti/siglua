@@ -1,0 +1,243 @@
+---
+title: "Spectral analysis"
+description: "FFT, windows, amplitude spectra, streaming spectrograms and PSD, Goertzel tone detection"
+---
+
+This group turns time-domain samples into frequency-domain information. There are two styles. The one-shot functions (`sig.fft`, `sig.ifft`, `sig.amp`, `sig.window`, `sig.peakfreq`) take whole arrays and return arrays. The streaming objects (`sig.stft`, `sig.welch`, `sig.goertzel`) take one sample at a time with `push`, like every other siglua object, and report when a block or frame completes.
+
+Which one to use:
+
+- A single array of samples, you want the spectrum: `sig.amp` (or `sig.fft` for the complex values).
+- A continuous stream, you want a spectrogram or amplitude per frame: `sig.stft`.
+- A continuous stream, you want a noise/power density estimate that settles with averaging: `sig.welch`.
+- One or two known frequencies, per block: `sig.goertzel` (cheaper than an FFT).
+
+| Function / constructor | Purpose |
+|---|---|
+| [`sig.fft`](#sig-fft), [`sig.ifft`](#sig-fft) | Complex DFT of any length and its inverse |
+| [`sig.amp`](#sig-amp) | Single-sided amplitude spectrum of an array |
+| [`sig.window`](#sig-window) | Window arrays (rect, hann, hamming, blackman, flattop) |
+| [`sig.stft`](#sig-stft) | Streaming spectrogram frames |
+| [`sig.welch`](#sig-welch) | Streaming power spectral density, averaged |
+| [`sig.goertzel`](#sig-goertzel) | Amplitude and phase of one frequency per block |
+| [`sig.peakfreq`](#sig-peakfreq) | Dominant frequency with sub-bin interpolation |
+
+Common conventions: frequency axes are in Hz and arrays are 1-based, so **bin $k$ lives at Lua index $k+1$** and has frequency $f_k = k\,f_s/n$. The one-sided spectrum has $\lfloor n/2\rfloor + 1$ bins, from DC (index 1) to Nyquist (only exactly $f_s/2$ for even $n$). The streaming objects follow the usual siglua [channel](concepts.qmd#channels) rules and report problems as Lua [errors](concepts.qmd#errors); the [time](concepts.qmd#time) argument of `push` is not used by the spectral objects, only the sample count matters.
+
+## `sig.fft(re [, im])` and `sig.ifft(re, im)` {#sig-fft}
+
+Discrete Fourier transform of any length $n \ge 1$. Powers of two use an iterative radix-2 algorithm; other lengths use Bluestein's chirp-z algorithm (still $O(n\log n)$, built on a power-of-two FFT of size at least $2n-1$).
+
+$$X_k = \sum_{j=0}^{n-1} x_j\, e^{-2\pi i jk/n}, \qquad x_j = \frac1n \sum_{k=0}^{n-1} X_k\, e^{2\pi i jk/n}$$
+
+The forward transform is **unscaled**; the inverse is scaled by $1/n$, so `ifft(fft(x))` returns `x`.
+
+| Call | Arguments | Returns |
+|---|---|---|
+| `sig.fft(re)` | real signal, array | `re, im` (two arrays of length $n$) |
+| `sig.fft(re, im)` | complex signal, two arrays of equal length | `re, im` |
+| `sig.ifft(re, im)` | spectrum, two arrays of equal length (both required) | `re, im` |
+
+Bin $k$ (Lua index $k+1$) corresponds to $f = k f_s/n$ for $k \le n/2$; the upper half is the negative-frequency mirror. For real input the spectrum is conjugate-symmetric, so a real sine of amplitude $A$ on bin $k$ gives $|X_k| = An/2$.
+
+{{< include _gen/spectral/fft_roundtrip.md >}}
+
+Notes:
+
+- Each call builds a plan (twiddles, and for non-powers of two the chirp) and allocates; for repeated spectra of a stream prefer `sig.stft`, which builds the plan once.
+- Empty arrays and mismatched `re`/`im` lengths raise an error. Non-power-of-two lengths are a little slower (roughly 2x, see Performance) and slightly less exact than radix-2, but round-trip error stays at rounding level.
+
+## `sig.amp(v [, fs [, window]])` {#sig-amp}
+
+Single-sided amplitude spectrum of the array `v` (at least 2 samples). `fs` defaults to 1 and must be positive; `window` is one of the [window](#sig-window) names and defaults to `"rect"`. Returns a record `{f = {...}, amp = {...}}` with $\lfloor n/2\rfloor+1$ bins.
+
+The scaling is chosen so that **a sine of amplitude $A$ reads $A$** at its bin. With window $w$, the value is the window's coherent gain compensated magnitude:
+
+$$a_k = \frac{c_k\,|X_k|}{\sum_j w_j}, \qquad c_k = \begin{cases}1 & k=0 \text{ or } k=n/2\\ 2 & \text{otherwise}\end{cases}$$
+
+DC and Nyquist have no negative-frequency twin, so they are not doubled. A DC offset therefore reads its true value, not twice it.
+
+{{< include _gen/spectral/amp_two_tones.md >}}
+
+```{ojs}
+//| echo: false
+amp_two_tones = FileAttachment("_data/spectral/amp_two_tones.csv").csv({typed: true})
+Plot.plot({
+  height: 260, grid: true,
+  x: {label: "f (Hz)"}, y: {label: "amplitude"},
+  marks: [Plot.line(amp_two_tones, {x: "f", y: "amp"})]
+})
+```
+
+Notes:
+
+- A tone that does not fall exactly on a bin is smeared over neighbouring bins and its peak reads low (up to 36% low with the rectangular window, see [windows](#sig-window)). Choose the window for the job.
+- The mean is not removed. Subtract it first if a large DC offset leaks into low bins (with a window, DC spreads to the first bins).
+
+## `sig.window(kind, n [, symmetric])` {#sig-window}
+
+Returns an array of `n` window coefficients (`n >= 1`). `kind` is one of `"rect"`, `"hann"`, `"hamming"`, `"blackman"`, `"flattop"` (any other string is an error).
+
+| Kind | Coherent gain | Main-lobe width (bins) | Highest side lobe | Use |
+|---|---|---|---|---|
+| `rect` | 1 | 2 | $-13$ dB | transient, or tone exactly on a bin |
+| `hann` | 0.5 | 4 | $-31$ dB, fast roll-off | general purpose, the default for `stft`/`welch` |
+| `hamming` | 0.54 | 4 | $-43$ dB | close tones, narrow side-lobes next to the main lobe |
+| `blackman` | 0.42 | 6 | $-58$ dB | high dynamic range |
+| `flattop` | 0.216 | 10 | $-93$ dB | accurate amplitude of isolated tones |
+
+The optional third argument selects the flavour:
+
+- **Periodic** (default, `symmetric` false/omitted): the window is the first $n$ points of a cosine sum with period $n$, $w_i = 0.5 - 0.5\cos(2\pi i/n)$ for Hann. This is what DFT analysis wants and what `amp`, `stft` and `welch` use internally.
+- **Symmetric** (`true`): $w_i$ uses $2\pi i/(n-1)$, so the window is symmetric about its centre. Use it for FIR design (`sig.fir_design`, see [filters](filters.qmd)), where linear phase needs symmetric taps.
+
+Which window for which job: the rectangular window has the narrowest main lobe but leaks badly for tones off a bin. Hann is the safe default and trades some amplitude accuracy (scalloping up to 15%) for low leakage. Flat-top has a very wide main lobe, so frequency resolution is poor, but the amplitude of a tone is read within about 0.1% wherever it falls between bins. Use flat-top to measure amplitudes, Hann/Hamming/Blackman to separate or see tones.
+
+```{ojs}
+//| echo: false
+windows = FileAttachment("_data/spectral/windows.csv").csv({typed: true})
+Plot.plot({
+  height: 260, grid: true, color: {legend: true},
+  x: {label: "sample"}, y: {label: "w"},
+  marks: [
+    Plot.line(windows.flatMap(d => ["rect", "hann", "hamming", "blackman", "flattop"].map(k => ({i: d.i, window: k, v: d[k]}))),
+              {x: "i", y: "v", stroke: "window"})
+  ]
+})
+```
+
+{{< include _gen/spectral/windows.md >}}
+
+The effect on a tone that sits between two bins (50.5 Hz, true amplitude 1):
+
+{{< include _gen/spectral/leakage.md >}}
+
+The rectangular window reads 0.64 and leaks far from the tone; Hann reads 0.85 with almost no far leakage; flat-top reads 0.999.
+
+## `sig.stft{n, hop, window, fs, db}` {#sig-stft}
+
+Streaming short-time Fourier transform: a spectrogram. Samples go into a ring buffer of `n` values; every `hop` samples (after the first `n`) the newest `n` samples are windowed, transformed and reported as a single-sided amplitude spectrum with the same scaling as [`sig.amp`](#sig-amp).
+
+**Options**
+
+| Option | Default | Meaning |
+|---|---|---|
+| `n` | required | Frame length in samples (>= 2, any length) |
+| `hop` | `n` | Samples between frames; `hop < n` overlaps frames |
+| `window` | `"hann"` | One of the [window](#sig-window) names (periodic form) |
+| `fs` | 1 | Sample rate in Hz, sets the `f` axis |
+| `db` | `false` | Report `20*log10(amp)` instead of linear amplitude |
+
+**`push(x)`** returns `nil` until a frame completes, then a record `{f = {...}, amp = ...}`. For a scalar `x`, `amp` is an array of $n/2+1$ values; for an array `x` (several [channels](concepts.qmd#channels)) `amp` is an array of such arrays, one per channel. All channels share the same `f`.
+
+| Method | Returns |
+|---|---|
+| `push(x)` | `nil`, or `{f, amp}` when a frame completes |
+| `get()` | The last completed `{f, amp}` (same shape), or `nil` if none yet |
+
+{{< include _gen/spectral/stft_chirp.md >}}
+
+Notes:
+
+- **Resolution.** The bin spacing is $f_s/n$ (3.9 Hz here); a longer frame resolves closer tones but covers more time. The time between frames is `hop/fs`: a smaller `hop` gives a smoother, more finely sampled spectrogram, but frames overlap and are not independent, and the cost per sample rises. Hann with 50% to 75% overlap is a common choice.
+- The first frame arrives after `n` samples, then one every `hop` samples. A change of input shape (scalar to array or a different length) restarts the object. `reset()` discards the buffered samples and the spectrum, as for every siglua object.
+- With `db = true` an exactly zero bin gives `-inf`.
+- `push` allocates new `f` and `amp` tables for every completed frame. If you only need a few bins, `sig.goertzel` avoids that.
+
+## `sig.welch{n, overlap, window, fs, alpha, db}` {#sig-welch}
+
+Streaming Welch power spectral density estimate. Each segment of `n` samples is windowed and transformed as in `stft`; the periodograms are then averaged, which reduces the variance of the estimate. The result is the **one-sided PSD in units$^2$/Hz**:
+
+$$P_k = \frac{c_k\,|X_k|^2}{f_s \sum_j w_j^2}$$
+
+with $c_k = 2$ except at DC and Nyquist (as for `amp`). Integrating the PSD recovers the signal power: $\sum_k P_k\, f_s/n \approx \operatorname{var}(x) + \bar x^2$ (the DC bin contributes the mean).
+
+**Options**
+
+| Option | Default | Meaning |
+|---|---|---|
+| `n` | required | Segment length in samples |
+| `overlap` | `n // 2` | Samples shared between consecutive segments (integer, `0..n-1`); hop is `n - overlap` |
+| `window` | `"hann"` | Window name |
+| `fs` | 1 | Sample rate in Hz |
+| `alpha` | `nil` | `nil`: cumulative mean of all segments so far. Number in $(0, 1]$: exponential forgetting $P \leftarrow P + \alpha(P_\text{new}-P)$ |
+| `db` | `false` | Report `10*log10(psd)` |
+
+**`push(x)`** returns `nil` until the first segment completes, then `{f = {...}, psd = ...}` (array for scalar input, array of arrays per channel for array input) after every new segment. The first segment initialises the estimate. `get()` returns the last result or `nil`.
+
+| Method | Returns |
+|---|---|
+| `push(x)` | `nil`, or `{f, psd}` whenever a segment completes |
+| `get()` | Last `{f, psd}` or `nil` |
+
+{{< include _gen/spectral/welch_noise.md >}}
+
+The tone has power $0.5^2/2 = 0.125$, so total variance is about 1.125; the sum above and the sample variance agree. The white-noise floor is $2\sigma^2/f_s$ per Hz.
+
+```{ojs}
+//| echo: false
+welch_noise = FileAttachment("_data/spectral/welch_noise.csv").csv({typed: true})
+Plot.plot({
+  height: 260, grid: true,
+  x: {label: "f (Hz)"}, y: {type: "log", label: "PSD (units²/Hz)"},
+  marks: [Plot.line(welch_noise.filter(d => d.f > 0), {x: "f", y: "psd"})]
+})
+```
+
+Notes:
+
+- The cumulative mean (`alpha = nil`) converges as $1/\sqrt{\text{segments}}$ but weights ancient data forever; for a non-stationary signal use `alpha`, e.g. 0.05 averages over roughly the last 20 segments.
+- A pure tone's PSD value depends on the window and bin width (it is a density); use `stft` or `amp` to read tone amplitudes and `welch` for noise levels.
+- `reset()` restarts the average (and the buffered samples).
+
+## `sig.goertzel{f, n, fs}` {#sig-goertzel}
+
+Goertzel's algorithm evaluates one DFT bin per block of `n` samples with a two-term recursion: one multiply-add per sample and no buffer, so it is much cheaper than an FFT when you need one or a few frequencies. `f` need not be an integer number of bins, but a tone is only read correctly (without leakage) when `n*f/fs` is an integer; otherwise the amplitude reads low and neighbouring tones leak in.
+
+**Options**
+
+| Option | Default | Meaning |
+|---|---|---|
+| `f` | required | Frequency to detect in Hz, $0 \le f \le f_s/2$ |
+| `n` | required | Block length in samples |
+| `fs` | required | Sample rate in Hz |
+
+**`push(x)`** accumulates a sample and returns the amplitude of the **last completed block** (`NaN` before the first block completes, then the same value until the next block ends).
+
+| Method | Returns |
+|---|---|
+| `push(x)` | Amplitude of the last completed block (`NaN` before the first) |
+| `amp()` | Same amplitude (number, `NaN` before the first block) |
+| `phase()` | Phase in radians in $(-\pi,\pi]$ of a cosine of that frequency that starts at the block's first sample (`NaN` before the first block) |
+
+Amplitude uses the same convention as `amp`: a sine of amplitude $A$ reads $A$ (not doubled at 0 and $f_s/2$). A pure `cos(2*pi*f*t + p)` starting at the block start reads phase `p`; a sine reads $p - \pi/2$.
+
+{{< include _gen/spectral/goertzel_tone.md >}}
+
+Notes:
+
+- The 770 Hz tone reads 0.4875 instead of 0.5: with $n=205$ it sits at bin 19.7, not an integer, and the absent 941 Hz detector shows 0.027 of leakage. Pick `n` so that `n*f/fs` is close to an integer (205 is the classic DTMF choice for this reason).
+- Cost is $O(1)$ per sample per frequency. Beyond roughly $\log_2 n$ frequencies an FFT is cheaper.
+- Only the getters `amp()` and `phase()` exist (they are methods, call them with `:`). `reset()` discards the current partial block.
+
+## `sig.peakfreq(f, amp)` {#sig-peakfreq}
+
+Finds the dominant frequency of a spectrum given as two equal-length arrays, typically the `f` and `amp` of `sig.amp` or `sig.stft`. Returns `frequency, amplitude`.
+
+The DC bin (first element) is excluded from the search. For the largest remaining bin $k$ with neighbours $l, c, r$ the peak is refined by a parabola through the three points:
+
+$$\delta = \tfrac12\,\frac{l-r}{l-2c+r},\qquad f = f_k + \delta\,(f_{k+1}-f_k),\qquad a = c - \tfrac14 (l-r)\,\delta$$
+
+No interpolation (the bin itself is returned) happens when the maximum is the last bin, or when it is not a local maximum, which occurs when the DC bin is larger than it. Empty arrays or arrays of different lengths are an error; a single element is returned as is.
+
+{{< include _gen/spectral/peakfreq_subbin.md >}}
+
+Notes:
+
+- The raw maximum bin is 123 Hz; interpolation lands within 0.05 Hz of the true 123.4 Hz. The interpolated amplitude is still slightly low (1.90 instead of 2) because the parabola fits a linear amplitude with a Hann main lobe. Use a flat-top window with `sig.amp` for an accurate amplitude and `peakfreq` only for the frequency.
+- A strong DC offset that is wider than a bin after windowing can dominate the first bins. Remove the mean from the data before computing the spectrum.
+- Ties go to the lowest frequency.
+
+## Performance {#performance}
+
+Measured with `bench/bench.lua` on an Apple-silicon laptop: a 1024-point `sig.fft` call takes about 24 µs, a 1000-point (Bluestein) call about 56 µs, and one `sig.stft{n = 1024, hop = 256}` frame about 18 µs (cost per completed frame, the per-sample cost between frames is a ring-buffer write). `sig.fft` timings include building the plan and converting Lua tables, so they are higher than the transform alone. Treat these as orders of magnitude, not guarantees; run `bench/bench.lua` on your own hardware.

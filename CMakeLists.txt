@@ -15,6 +15,8 @@ endif()
 option(SIGLUA_BUILD_MODULE "Build siglua.so for require() in a stock Lua 5.4" ${_module_default})
 set(SIGLUA_LUA_TARGET "" CACHE STRING
     "Existing Lua 5.4 library target to bind to (e.g. dash_lua); empty: fetch Lua 5.4.7")
+set(SIGLUA_MODULE_LUA_INCLUDE "" CACHE PATH
+    "Headers of the Lua the module is for (e.g. /opt/homebrew/include/lua5.5); empty: those of the bound Lua")
 
 include(FetchContent)
 
@@ -63,8 +65,12 @@ if(SIGLUA_BUILD_MODULE)
   add_library(siglua_module MODULE src/lua/siglua_lua.cpp)
   set_target_properties(siglua_module PROPERTIES OUTPUT_NAME siglua PREFIX ""
                         SUFFIX ".so")
-  target_include_directories(siglua_module PRIVATE
-    $<TARGET_PROPERTY:${SIGLUA_LUA_TARGET},INTERFACE_INCLUDE_DIRECTORIES>)
+  if(SIGLUA_MODULE_LUA_INCLUDE)
+    target_include_directories(siglua_module PRIVATE ${SIGLUA_MODULE_LUA_INCLUDE})
+  else()
+    target_include_directories(siglua_module PRIVATE
+      $<TARGET_PROPERTY:${SIGLUA_LUA_TARGET},INTERFACE_INCLUDE_DIRECTORIES>)
+  endif()
   target_link_libraries(siglua_module PRIVATE siglua)
   if(APPLE)
     target_link_options(siglua_module PRIVATE -undefined dynamic_lookup)
@@ -85,6 +91,9 @@ if(SIGLUA_BUILD_TESTS)
   target_link_libraries(siglua_tests PRIVATE siglua)
   target_include_directories(siglua_tests SYSTEM PRIVATE ${siglua_doctest_SOURCE_DIR})
   add_test(NAME core COMMAND siglua_tests)
+  # every example of the documentation site must run
+  add_test(NAME docs_examples COMMAND siglua_run _tools/run_examples.lua
+           WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/docs)
 
   # siglua_run file.lua: standard libs + global `sig`, as in the dashboard
   add_executable(siglua_run tests/siglua_run.cpp)
@@ -96,7 +105,13 @@ if(SIGLUA_BUILD_TESTS)
   endforeach()
 
   # require "siglua" from a stock interpreter (only when Lua was fetched here)
-  if(SIGLUA_BUILD_MODULE AND TARGET siglua_liblua)
+  if(SIGLUA_BUILD_MODULE AND SIGLUA_MODULE_LUA_INCLUDE)
+    find_program(SIGLUA_LUA_EXE NAMES lua5.5 lua5.4 lua) # the module's Lua
+    if(SIGLUA_LUA_EXE)
+      add_test(NAME lua_require COMMAND ${SIGLUA_LUA_EXE} -e
+        "package.cpath='$<TARGET_FILE_DIR:siglua_module>/?.so' local s = require 'siglua' assert(s.stats():push(2) == 2) print('ok require')")
+    endif()
+  elseif(SIGLUA_BUILD_MODULE AND TARGET siglua_liblua)
     add_executable(siglua_lua_interp ${siglua_lua_SOURCE_DIR}/lua.c)
     target_link_libraries(siglua_lua_interp PRIVATE siglua_liblua)
     set_target_properties(siglua_lua_interp PROPERTIES ENABLE_EXPORTS ON

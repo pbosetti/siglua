@@ -1,0 +1,17 @@
+/*-- scss:rules --*/
+
+// Printed output of an example, right below its code
+.example-output {
+  margin-top: -0.6rem;
+  margin-bottom: 1rem;
+  pre {
+    border-left: 3px solid $primary;
+    background-color: rgba($primary, 0.06);
+    font-size: 0.85em;
+  }
+}
+
+// API signature headings
+h3 code, h2 code {
+  font-size: 0.95em;
+}

@@ -185,6 +185,7 @@ double Drift::push(double x, double) {
 }
 
 void Drift::restart() {
+  _p = 0.5;
   _mean = _last;
   _m2 = 0;
   _n = std::isnan(_last) ? 0 : 1;

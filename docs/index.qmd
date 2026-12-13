@@ -1,0 +1,71 @@
+---
+title: "siglua"
+subtitle: "Realtime signal processing for Lua, with a C++ core"
+description: "Running statistics, IIR/FIR filters, spectra and event detection for streams of scalars, vectors and matrices."
+---
+
+siglua is a Lua 5.4 library for processing data streams one sample at a time. It covers running statistics, drift and change detection, digital filters, spectral analysis, event detection and timestamp handling. It works on scalars, vectors and matrices alike.
+
+It was written for the scripts of the [MADS dashboard](https://github.com/mads-net/mads_dashboard), where it is built in as the global `sig`, but it works in any Lua 5.4 or 5.5. The processing runs in C++, so a call costs the Lua VM a single instruction, and an object costs tens of nanoseconds per sample.
+
+{{< include _gen/concepts/quickstart.md >}}
+
+```{ojs}
+//| echo: false
+quickstart = FileAttachment("_data/concepts/quickstart.csv").csv({typed: true})
+Plot.plot({
+  height: 240, grid: true, color: {legend: true},
+  x: {label: "t (s)"}, y: {label: null},
+  marks: [
+    Plot.line(quickstart.flatMap(d => ["raw", "filtered"].map(k => ({t: d.t, series: k, v: d[k]}))),
+              {x: "t", y: "v", stroke: "series"})
+  ]
+})
+```
+
+## What's inside
+
+| Group | Objects and functions |
+|-------|-----------------------|
+| [Running statistics](statistics.qmd) | `stats`, `ewma`, `mstats`/`movavg`, `drift`, `cusum`, `cov` |
+| [Filters](filters.qmd) | `lowpass`, `highpass`, `butter`, `notch`, `sos`, `fir`, `fir_design`, `savgol`, `median`, `hampel`, `deriv`, `integ` |
+| [Spectral analysis](spectral.qmd) | `fft`, `ifft`, `amp`, `window`, `stft`, `welch`, `goertzel`, `peakfreq` |
+| [Events, time and vectors](events.qmd) | `peaks`, `schmitt`, `zerocross`, `time`, `rate`, `resample`, `norm`, `dot`, `cross` |
+
+Start with [Concepts](concepts.qmd), which gives the rules all objects share: channels, time, errors and realtime behaviour. Then see [MADS dashboard](dashboard.qmd) for ready-made dashboard scripts.
+
+## Building {#building}
+
+siglua needs CMake 3.24 or newer and a C++20 compiler. CMake fetches Lua 5.4.7 and doctest.
+
+```bash
+git clone https://github.com/pbosetti/siglua.git && cd siglua
+cmake -S . -B build -G Ninja
+cmake --build build
+ctest --test-dir build
+```
+
+The build produces:
+
+| Target | What |
+|--------|------|
+| `siglua` | the C++ core (static library) |
+| `siglua_lua` | the Lua bindings (static), exporting `luaopen_siglua` |
+| `siglua.so` | a module for `require "siglua"` in a stock Lua (not on Windows) |
+| `siglua_run` | a host that runs `siglua_run file.lua` with the global `sig` set; the examples on this site run through it |
+
+A stock interpreter loads only a module built for its own Lua version. To build `siglua.so` for another Lua, such as Homebrew's 5.5, pass that Lua's headers:
+
+```bash
+cmake -S . -B build -G Ninja -DSIGLUA_MODULE_LUA_INCLUDE=/opt/homebrew/include/lua5.5
+cmake --build build
+lua -e "package.cpath = 'build/?.so;' .. package.cpath" -e "sig = require 'siglua'" yourscript.lua
+```
+
+## About the examples
+
+Every code block on this site is a script that runs with siglua each time the site is built. The output shown under it is the real output. The same scripts run as a test (`ctest -R docs_examples`), so they can't go out of date. They live in [`docs/examples/`](https://github.com/pbosetti/siglua/tree/main/docs/examples).
+
+## Credits
+
+The running statistics and the drift detector follow [recurstats](https://github.com/pbosetti/recurstats) by Paolo Bosetti. siglua's drift detector reproduces its p-values to within 1e-14.

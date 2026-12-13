@@ -29,7 +29,8 @@ extern "C" {
 namespace {
 using namespace siglua;
 
-// Raises f()'s exception message as a Lua error, after f's locals are gone.
+// Raises f()'s exception message as a Lua error (on argument 1), after f's
+// locals are gone.
 template <class F> int guard(lua_State *L, F &&f) {
   char err[256] = "";
   int nret = 0;
@@ -38,8 +39,8 @@ template <class F> int guard(lua_State *L, F &&f) {
   } catch (const std::exception &e) {
     std::snprintf(err, sizeof err, "%s", e.what());
   }
-  if (*err)
-    return luaL_error(L, "%s", err);
+  if (*err) // constructors and functions: argument 1 holds what was invalid
+    return luaL_argerror(L, 1, err);
   return nret;
 }
 
@@ -422,6 +423,9 @@ int l_mstats(lua_State *L) {
   return guard(L, [&] { return new_ud<Obj<MStats>>(L, MStats(n)), 1; });
 }
 
+// a distinct function, so that error messages name sig.mstats, not the alias
+int l_movavg(lua_State *L) { return l_mstats(L); }
+
 int l_drift(lua_State *L) {
   const double bufpow = opt_num(L, "bufpow", 4), alpha = opt_num(L, "alpha", 0.01);
   const bool ar = opt_bool(L, "auto_reset", false);
@@ -733,7 +737,7 @@ int m_spec_push(lua_State *L) {
   bool ready = false;
   for (std::size_t i = 0; i < o->ch.size(); ++i) // channels in lockstep
     ready = o->ch[i].push(o->in[i]);
-  return ready ? spec_result(L, o) : 0;
+  return ready ? spec_result(L, o) : (lua_pushnil(L), 1);
 }
 
 int m_spec_get(lua_State *L) { return spec_result(L, self<SpecObj>(L)); }
@@ -898,7 +902,7 @@ int m_res_push(lua_State *L) {
   o->xs.clear();
   o->rs.push(t, o->in.data(), s.n(), o->ts, o->xs);
   if (o->ts.empty())
-    return 0;
+    return lua_pushnil(L), 1;
   lua_createtable(L, 0, 2);
   push_array(L, o->ts.data(), o->ts.size());
   lua_setfield(L, -2, "t");
@@ -1036,7 +1040,7 @@ extern "C" int luaopen_siglua(lua_State *L) {
       {"stats", l_stats},
       {"ewma", l_ewma},
       {"mstats", l_mstats},
-      {"movavg", l_mstats},
+      {"movavg", l_movavg},
       {"drift", l_drift},
       {"cusum", l_cusum},
       {"cov", l_cov},

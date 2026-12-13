@@ -1,0 +1,320 @@
+---
+title: "Running statistics"
+description: "Cumulative, exponentially weighted and sliding-window statistics, drift and change detection, and running covariance."
+---
+
+These objects summarise a stream one sample at a time, in constant memory (except the sliding window, which keeps its `n` samples). Pick by the horizon you care about: everything so far ([`sig.stats`](#sig-stats)), a recent past that fades smoothly ([`sig.ewma`](#sig-ewma)), or exactly the last `n` samples ([`sig.mstats`](#sig-mstats)). The detectors ([`sig.drift`](#sig-drift), [`sig.cusum`](#sig-cusum)) turn a stream into an alarm, and [`sig.cov`](#sig-cov) relates several channels to each other.
+
+| Constructor | Purpose |
+|---|---|
+| [`sig.stats`](#sig-stats) | Cumulative count, mean, variance, min, max, skewness, kurtosis, rms |
+| [`sig.ewma`](#sig-ewma) | Exponentially weighted mean and variance, by `alpha` or by time constant `tau` |
+| [`sig.mstats`](#sig-mstats) (`sig.movavg`) | Statistics of the last `n` samples, including median |
+| [`sig.drift`](#sig-drift) | Student t-test p-value of the recent mean against the long-run mean |
+| [`sig.cusum`](#sig-cusum) | Two-sided CUSUM change detector |
+| [`sig.cov`](#sig-cov) | Running mean vector, covariance and correlation matrices |
+
+All objects except `sig.cov` work on [channels](concepts.qmd#channels): a number, an array or a matrix goes in, and the same shape comes out; each element is an independent channel. `push(x [, t])` returns the main output and `reset()` restores the fresh state. Getters return `nil` before the first push and `NaN` while a statistic is undefined (see [errors](concepts.qmd#errors)). The optional timestamp `t` is only used by `sig.ewma` in `tau` mode (see [time](concepts.qmd#time)).
+
+## `sig.stats()` {#sig-stats}
+
+Cumulative statistics over every sample since construction or `reset()`. The mean and the second moment use Welford's update, $\bar x_n = \bar x_{n-1} + (x_n - \bar x_{n-1})/n$, and the third and fourth central moments use the Pébay update formulas, so the results stay accurate on long runs and with a large offset. Memory and time per sample are constant.
+
+**Options:** none.
+
+**`push(x [, t])`** returns the current mean; `t` is ignored.
+
+| Method | Returns |
+|---|---|
+| `count()` | Number of samples |
+| `mean()` | Mean |
+| `var()`, `std()` | Sample variance $M_2/(n-1)$ and its square root; `NaN` for $n < 2$ |
+| `min()`, `max()` | Extremes |
+| `skew()` | Population skewness $g_1 = \sqrt n\,M_3 / M_2^{3/2}$; `NaN` for $n < 3$ or zero variance |
+| `kurt()` | Population excess kurtosis $g_2 = n\,M_4/M_2^2 - 3$ (0 for a Gaussian); `NaN` for $n < 4$ or zero variance |
+| `rms()` | $\sqrt{\bar x^2 + M_2/n}$, the root mean square |
+| `reset()` | Forget everything |
+
+{{< include _gen/statistics/stats_basic.md >}}
+
+A vector input gives one set of statistics per component:
+
+{{< include _gen/statistics/stats_vector.md >}}
+
+Notes:
+
+- `var` and `std` use $n-1$ (sample), while `skew`, `kurt` and `rms` use $n$ (population). They are not bias-corrected small-sample estimators.
+- Because it never forgets, `sig.stats` is the wrong tool for a signal whose level changes; use [`sig.ewma`](#sig-ewma) or [`sig.mstats`](#sig-mstats).
+
+## `sig.ewma{alpha}` and `sig.ewma{tau, fs}` {#sig-ewma}
+
+Exponentially weighted mean and variance. With smoothing factor $\alpha$ the recursion is
+
+$$
+d = x_n - \mu_{n-1},\qquad \mu_n = \mu_{n-1} + \alpha d,\qquad s^2_n = (1-\alpha)\,(s^2_{n-1} + \alpha d^2).
+$$
+
+The first sample initialises the mean to $x_1$ and the variance to 0.
+
+**Options**
+
+| Option | Default | Meaning |
+|---|---|---|
+| `alpha` | 0.1 | Fixed smoothing factor in $(0, 1]$. Ignored when `tau` is given. |
+| `tau` | none | Time constant in seconds (> 0). Switches to time-aware mode. |
+| `fs` | 1 | Sample rate in Hz, used for `dt` when no timestamp is passed in `tau` mode. |
+
+**`push(x [, t])`** returns the EW mean. `t` is used only in `tau` mode.
+
+| Method | Returns |
+|---|---|
+| `mean()` | EW mean |
+| `var()`, `std()` | EW variance and standard deviation (0 after the first sample) |
+| `reset()` | Fresh state |
+
+**Choosing `alpha` or `tau`.** With a fixed `alpha`, every sample has the same weight regardless of when it arrived, which is right for a steady sample rate. In `tau` mode the weight is computed from the time elapsed since the previous sample:
+
+$$
+\alpha = 1 - e^{-\Delta t/\tau}.
+$$
+
+A step input then reaches 63 % of its final value $\tau$ seconds after the step, no matter how irregularly the samples arrive. Without timestamps $\Delta t = 1/f_s$, so `{tau = tau, fs = fs}` equals a fixed `alpha = 1 - exp(-1/(fs*tau))`. A repeated timestamp ($\Delta t = 0$) gives $\alpha = 0$ and changes nothing.
+
+**Equivalent window.** For white noise, the variance of the EW mean is $\alpha/(2-\alpha)$ times the variance of the input, which equals the variance of an $N$-sample moving average for
+
+$$
+N \approx \frac{2}{\alpha} - 1 .
+$$
+
+So `alpha = 0.1` smooths as much as a 19-sample moving average. The step response time constant is $\tau \approx 1/\alpha$ samples (9.5 samples for `alpha = 0.1`), which is a different, and shorter, notion of window length: the EWMA reacts to a step faster than the moving average with the same noise rejection, and it never forgets completely.
+
+{{< include _gen/statistics/ewma_basic.md >}}
+
+The raw signal below jumps from 0 to 3 at 10 s. The band is the EW mean plus and minus one EW standard deviation.
+
+{{< include _gen/statistics/ewma_band.md >}}
+
+```{ojs}
+//| echo: false
+ewma_band = FileAttachment("_data/statistics/ewma_band.csv").csv({typed: true})
+Plot.plot({
+  height: 280, grid: true, color: {legend: true},
+  x: {label: "t (s)"}, y: {label: null},
+  marks: [
+    Plot.line(ewma_band.flatMap(d => [
+      {t: d.t, series: "raw", v: d.raw},
+      {t: d.t, series: "mean", v: d.mean},
+      {t: d.t, series: "mean + std", v: d.upper},
+      {t: d.t, series: "mean - std", v: d.lower}]),
+      {x: "t", y: "v", stroke: "series"})
+  ]
+})
+```
+
+Notes:
+
+- The std band widens during the jump because the EW variance includes the step itself, then relaxes to the noise level.
+- Cost is a few multiplications per sample; in `tau` mode one `expm1` is added.
+
+## `sig.mstats{n}` and `sig.movavg` {#sig-mstats}
+
+Statistics of the last `n` samples. `sig.movavg` is an alias for the same constructor. Until `n` samples have arrived the window holds fewer, and `count()` grows from 1 to `n`; all statistics use the samples present.
+
+**Options**
+
+| Option | Default | Meaning |
+|---|---|---|
+| `n` | required | Window length, a positive integer |
+
+**`push(x [, t])`** returns the moving mean; `t` is ignored.
+
+| Method | Returns |
+|---|---|
+| `count()` | Samples in the window (1 to `n`) |
+| `mean()` | Mean of the window |
+| `var()`, `std()` | Sample variance (n-1) and standard deviation; `NaN` with one sample |
+| `rms()` | $\sqrt{\bar x^2 + M_2/m}$ over the $m$ samples present |
+| `min()`, `max()`, `median()` | Order statistics of the window |
+| `reset()` | Empty the window |
+
+The mean and variance are updated in O(1) when the oldest sample is replaced. The window is also kept sorted so that `min`, `max` and `median` can be read directly; each push inserts the new value and removes the old one with an O(n) `memmove`, which is fast for the window lengths typical of control loops (up to a few thousand) but not for very long windows. Since the running updates accumulate rounding error, the mean and variance are recomputed from the window every $4n$ samples.
+
+{{< include _gen/statistics/mstats_spikes.md >}}
+
+```{ojs}
+//| echo: false
+mstats_spikes = FileAttachment("_data/statistics/mstats_spikes.csv").csv({typed: true})
+Plot.plot({
+  height: 280, grid: true, color: {legend: true},
+  x: {label: "sample"}, y: {label: null},
+  marks: [
+    Plot.line(mstats_spikes.flatMap(d => ["raw", "mean", "median"].map(k => ({t: d.t, series: k, v: d[k]}))),
+              {x: "t", y: "v", stroke: "series"})
+  ]
+})
+```
+
+Notes:
+
+- The moving mean is pulled by each spike for `n` samples, while the median ignores isolated spikes, and even a two-sample burst, in a 21-sample window. With the median use a window longer than twice the longest burst you want to reject.
+- A moving window delays the signal by about $(n-1)/2$ samples.
+- For smoothing without a window buffer, see [`sig.ewma`](#sig-ewma).
+
+## `sig.drift{bufpow, alpha, auto_reset}` {#sig-drift}
+
+A drift detector after [recurstats](https://github.com/pbosetti/recurstats). It keeps the running mean and standard deviation of all samples since the last (re)start, plus a ring buffer of the last $B = 2^{\text{bufpow}}$ samples. On each push it tests whether the buffer mean $\bar x_B$ is compatible with the running mean $\mu$, with Student's t statistic
+
+$$
+t = \frac{\mu - \bar x_B}{s_B/\sqrt B},\qquad \text{df} = B - 1,
+$$
+
+where $s_B$ is the sample standard deviation of the buffer. `push` returns the two-sided p-value of this test. A small p means the recent samples have moved away from the long-run level. The implementation was verified against recurstats' C code to 1e-14.
+
+**Options**
+
+| Option | Default | Meaning |
+|---|---|---|
+| `bufpow` | 4 | Buffer holds $2^{\text{bufpow}}$ samples; integer 1..16 |
+| `alpha` | 0.01 | Significance level in $(0, 1)$: `drifted()` is `p < alpha` |
+| `auto_reset` | false | Call `restart()` automatically whenever `p < alpha` |
+
+**`push(x [, t])`** returns p; `t` is ignored. The result is 0.5 (no evidence) until `count() > 2 * 2^bufpow`, and also while the running variance is zero.
+
+| Method | Returns |
+|---|---|
+| `p()` | The p-value of the last push |
+| `drifted()` | 1 if `p < alpha`, else 0 |
+| `count()`, `mean()`, `std()` | Running statistics since the last (re)start |
+| `restart()` | Running mean = last sample, count = 1, variance 0 (recurstats `rs_reset`). The buffer is kept. |
+| `reset()` | Fresh state, including the buffer |
+
+{{< include _gen/statistics/drift_step.md >}}
+
+```{ojs}
+//| echo: false
+drift_step = FileAttachment("_data/statistics/drift_step.csv").csv({typed: true})
+Plot.plot({
+  height: 220, grid: true,
+  x: {label: "sample"}, y: {label: "signal"},
+  marks: [Plot.line(drift_step, {x: "n", y: "x"})]
+})
+```
+
+```{ojs}
+//| echo: false
+Plot.plot({
+  height: 240, grid: true,
+  x: {label: "sample"}, y: {type: "log", label: "p-value"},
+  marks: [
+    Plot.line(drift_step, {x: "n", y: "p"}),
+    Plot.ruleY([0.01], {stroke: "red"})
+  ]
+})
+```
+
+The p-value sits at 0.5 for the first 33 samples, wanders while the signal is stationary, and falls below `alpha` (red line) a few samples after the step.
+
+Notes:
+
+- After `restart()` the running statistics hold one sample, so the test is again suppressed (`p = 0.5`) until `count() > 2 * 2^bufpow`. `restart()` also sets `p()` back to 0.5.
+- With `auto_reset = true` the push that raises the alarm still returns the small p (and `drifted()` is 1 right after it), and the detector then rearms on the new level. Use this to get one alarm per level change instead of a continuous alarm.
+- The running mean spans the whole history, so a slow drift is detected late if the history is long. Call `restart()` when the process is known to have changed state.
+- Cost per sample is O(B) for the buffer mean and variance, plus an incomplete-beta evaluation.
+
+## `sig.cusum{target, k, h, warmup}` {#sig-cusum}
+
+Two-sided cumulative-sum change detector. It accumulates deviations from a target and alarms when the sum exceeds a threshold, which finds a small persistent shift far sooner than a threshold on single samples:
+
+$$
+S^+_n = \max\bigl(0,\; S^+_{n-1} + x_n - \mu_0 - k\bigr),\qquad
+S^-_n = \max\bigl(0,\; S^-_{n-1} + \mu_0 - x_n - k\bigr).
+$$
+
+An upward alarm is raised when $S^+ > h$, a downward alarm when $S^- > h$. After an alarm both sums are set to zero.
+
+**Options**
+
+| Option | Default | Meaning |
+|---|---|---|
+| `target` | nil | The reference mean $\mu_0$. If nil, it is learned as the mean of the first `warmup` samples. |
+| `k` | 0 | Allowance (slack) $\ge 0$, in signal units |
+| `h` | 5 | Alarm threshold $> 0$, in signal units |
+| `warmup` | 20 | Samples used to learn the target when `target` is nil; ignored if `target` is given |
+
+**`push(x [, t])`** returns +1 (mean rose), -1 (mean fell) or 0; `t` is ignored. It returns 0 during the warmup, and the sums stay 0 until the target is known.
+
+| Method | Returns |
+|---|---|
+| `pos()`, `neg()` | Current $S^+$ and $S^-$ |
+| `target()` | The target (`NaN` until learned) |
+| `reset()` | Fresh state; a learned target is forgotten, an explicit one is kept |
+
+**Choosing `k` and `h`.** `k`, `h` and the data are all in signal units, so express them in multiples of the noise standard deviation $\sigma$. Set `k` to half the shift $\delta$ you want to detect, $k = \delta/2$: a smaller shift then has a negative drift in the sums and is ignored, a larger one accumulates at $|\Delta| - k$ per sample. Set `h` around $4\sigma$ to $5\sigma$ (larger gives fewer false alarms and a longer delay). The mean detection delay for a shift $\delta$ is roughly $h/(\delta - k)$ samples.
+
+The example detects a shift of one $\sigma$ with $k = 0.5\sigma$, and compares it with a plain 3-sigma threshold on the samples.
+
+{{< include _gen/statistics/cusum_shift.md >}}
+
+```{ojs}
+//| echo: false
+cusum_shift = FileAttachment("_data/statistics/cusum_shift.csv").csv({typed: true})
+Plot.plot({
+  height: 260, grid: true, color: {legend: true},
+  x: {label: "sample"}, y: {label: "S+ (up), -S- (down)"},
+  marks: [
+    Plot.line(cusum_shift.flatMap(d => [
+      {n: d.n, series: "S+", v: d.pos},
+      {n: d.n, series: "-S-", v: d.neg}]),
+      {x: "n", y: "v", stroke: "series"}),
+    Plot.ruleY([6, -6], {stroke: "red"}),
+    Plot.ruleX([200], {stroke: "gray"})
+  ]
+})
+```
+
+The grey line marks the shift, the red lines are $\pm h$. The sums reset after each alarm, so a persistent shift keeps producing alarms, about every $h/(\delta-k)$ samples. Latch the first one in your script if you only need the event.
+
+Notes:
+
+- The target learned from a short warmup has its own error $\sigma/\sqrt{\text{warmup}}$, which acts like a small constant shift. Use a long warmup (100 samples here), or give `target` when it is known.
+- Do not use the output as a level: it is only an event. The sums `pos()` and `neg()` are the continuous measure.
+
+## `sig.cov()` {#sig-cov}
+
+Running mean vector, covariance matrix and correlation matrix of a $d$-dimensional sample, using Welford co-moments. Unlike the other objects of this page it is **not element-wise**: `push` takes one vector of $d$ values (one observation of $d$ variables) and the outputs are matrices, not the shape of the input. The dimension is set by the first push; a different length later restarts the object.
+
+**Options:** none.
+
+**`push(v)`** takes an array of $d$ numbers and returns the current mean vector (array of $d$).
+
+| Method | Returns |
+|---|---|
+| `count()` | Number of observations |
+| `mean()` | Mean vector, array of $d$ |
+| `cov()` | $d \times d$ sample covariance matrix (divides by $n-1$), array of arrays; `NaN` for $n < 2$ |
+| `corr()` | $d \times d$ correlation matrix, diagonal 1; `NaN` entries when a variable has zero variance |
+| `reset()` | Fresh state |
+
+All getters return `nil` before the first push.
+
+{{< include _gen/statistics/cov_corr.md >}}
+
+Notes:
+
+- Cost per sample is O($d^2$), and memory is O($d^2$).
+- It is cumulative like [`sig.stats`](#sig-stats), with no forgetting.
+- For the correlation between two signals, push `{a, b}` and read `corr()[1][2]`.
+
+## Choosing a statistic
+
+| Question | Object |
+|---|---|
+| What are the mean, spread, extremes of everything so far? | [`sig.stats`](#sig-stats) |
+| Is the distribution skewed or heavy-tailed? | [`sig.stats`](#sig-stats) (`skew`, `kurt`) |
+| What is the level now, with a smooth fade of the past, at an irregular rate? | [`sig.ewma{tau}`](#sig-ewma) |
+| What is the level now, at a fixed rate and cheaply? | [`sig.ewma{alpha}`](#sig-ewma) |
+| What is the mean, min, max or median of exactly the last `n` samples? | [`sig.mstats`](#sig-mstats) |
+| How do I reject isolated spikes? | [`sig.mstats`](#sig-mstats) (`median`) |
+| Has the signal moved away from its long-run level? | [`sig.drift`](#sig-drift) |
+| Did the mean shift by a small amount, in either direction? | [`sig.cusum`](#sig-cusum) |
+| How are several channels related? | [`sig.cov`](#sig-cov) |

@@ -1,0 +1,127 @@
+---
+title: "Concepts"
+description: "Objects, channels, time, errors and realtime behaviour: the rules every siglua function follows."
+---
+
+Every siglua object follows the same few rules, whatever it computes. This page describes them once. The reference pages then describe only what each object computes.
+
+## Objects and methods {#objects}
+
+A constructor takes an options table and returns an object. Every object has the same core methods:
+
+| Method | Does |
+|--------|------|
+| `obj:push(x [, t])` | Feeds one sample `x`, taken at time `t`, and returns the object's main output (the mean, the filtered sample, an event code...) |
+| `obj:reset()` | Returns the object to its state right after construction |
+| `obj:<getter>()` | Reads a quantity: `s:mean()`, `s:std()`, `z:freq()`... |
+
+```lua
+local f = sig.butter{type = "lp", order = 4, fc = 5, fs = 100}  -- construct once
+local y = f:push(x)                                             -- then push every sample
+```
+
+Options are named and validated. Missing required options, values of the wrong type and unknown names raise errors (see [Errors](#errors)). The options table can be left out when nothing is required: `sig.stats()`.
+
+Create objects once and push samples into them. An object keeps its state (filter memory, running sums, ring buffers) between calls. In a MADS dashboard script this means creating objects outside `process()` (see [MADS dashboard](dashboard.qmd)).
+
+Some outputs are undefined at first, for example a variance after a single sample, or a Goertzel amplitude before its first block is complete. These outputs are NaN. Test for NaN with `v ~= v`.
+
+## Channels: numbers, arrays and matrices {#channels}
+
+`x` can be a number, an array of numbers, or a matrix (an array of rows of equal length). Each element is an **independent channel**: an object pushed a 3-vector behaves as three separate objects, one per element. The result, from `push` and from every getter, has the same shape as the input.
+
+{{< include _gen/concepts/shapes.md >}}
+
+So one `sig.butter` filters all three axes of an accelerometer, and one `sig.stats` tracks every cell of a heatmap. Matrices are processed row by row. The few objects that combine channels say so: [`sig.cov`](statistics.qmd#sig-cov) takes a vector and returns matrices, and spectral objects return one spectrum per channel.
+
+The first sample fixes the shape. A sample of a different shape **restarts** the object with fresh channels, because the old state has no meaning for the new layout. Getters return `nil` before the first sample:
+
+{{< include _gen/concepts/restart.md >}}
+
+## Time {#time}
+
+The optional `t` of `push(x, t)` is the sample time in seconds: a number, or an ISO 8601 date-time string such as `"2026-01-01T12:00:00.250Z"`. [`sig.time`](events.qmd#sig-time) describes the accepted formats. They are the same as the MADS dashboard's.
+
+Only time-aware objects use `t`:
+
+* [`sig.lowpass` and `sig.highpass`](filters.qmd#sig-lowpass)
+* [`sig.ewma{tau}`](statistics.qmd#sig-ewma)
+* [`sig.deriv` and `sig.integ`](filters.qmd#sig-deriv)
+* [`sig.peaks`](events.qmd#sig-peaks)
+* [`sig.schmitt` and `sig.zerocross`](events.qmd#sig-schmitt)
+* [`sig.rate`](events.qmd#sig-rate)
+* [`sig.resample`](events.qmd#sig-resample)
+
+The others assume uniform sampling at the `fs` you give them, and ignore `t`.
+
+When `t` is left out, a time-aware object uses its own **sample clock**. The clock starts at 0 and advances by `1/fs` per sample, with `fs` the object's option (default 1). Times you do pass can be irregular: each step is weighted by its real interval.
+
+{{< include _gen/concepts/time.md >}}
+
+```{ojs}
+//| echo: false
+concepts_time = FileAttachment("_data/concepts/time.csv").csv({typed: true})
+Plot.plot({
+  height: 240, grid: true, color: {legend: true},
+  x: {label: "t (s)"}, y: {label: null},
+  marks: [
+    Plot.dot(concepts_time, {x: "t", y: "raw", r: 1.5, fill: "lightgray"}),
+    Plot.line(concepts_time, {x: "t", y: "lp", stroke: "steelblue"})
+  ]
+})
+```
+
+## Errors {#errors}
+
+Invalid input raises an ordinary Lua error. The message names the function and the argument:
+
+{{< include _gen/concepts/errors.md >}}
+
+NaN inputs are rejected because they would corrupt the state for good: a NaN in a running sum stays NaN, and a NaN in a sorted window breaks its order. Inputs that come from JSON, as in the dashboard, can't be NaN. Only values computed in a script can be (`0/0`).
+
+::: {.callout-note}
+In the MADS dashboard, an error stops the script's run and shows the message in the Scripts panel. Check the options when you write the script: a constructor at the top of the file fails as soon as the script loads, not on the first message.
+:::
+
+## Composing objects {#patterns}
+
+Objects compose by passing one's output to the next. Decimation is plain Lua: compute on every sample, and output only now and then. This example low-passes a signal, takes its moving RMS, and switches a Schmitt trigger on the RMS level. It prints every 50th sample:
+
+{{< include _gen/concepts/chain.md >}}
+
+```{ojs}
+//| echo: false
+concepts_chain = FileAttachment("_data/concepts/chain.csv").csv({typed: true})
+Plot.plot({
+  height: 260, grid: true, color: {legend: true},
+  x: {label: "t (s)"}, y: {label: null},
+  marks: [
+    Plot.line(concepts_chain.flatMap(d => ["x", "rms", "state"].map(k => ({t: d.t, series: k, v: d[k]}))),
+              {x: "t", y: "v", stroke: "series"})
+  ]
+})
+```
+
+## Realtime behaviour {#realtime}
+
+siglua is built to process streams one sample at a time with a small, predictable cost per sample:
+
+- **Memory is allocated when an object is created and when the input shape changes, never per sample.** Buffers (FIR history, sliding windows, FFT frames) are fixed-size rings.
+- **Costs per sample**, per channel:
+  - O(1) for statistics, exponential averages, IIR filters, Goertzel and events.
+  - O(taps) for FIR and Savitzky-Golay filters.
+  - O(n) for the window statistics: median, min/max and Hampel move up to `n` doubles with `memmove`, which takes a few tens of nanoseconds for windows of a few hundred samples.
+  - O(n log n) per spectral frame, once every `hop` samples.
+- **Lua tables are created only for array and matrix results.** A number in gives a number out, with no allocation. For arrays, the result table is new on every call, so keep the results you need rather than the tables.
+- **Measured costs** on an Apple-silicon laptop (`bench/bench.lua`): about 35 ns per push for a scalar `stats`, `ewma` or 4th-order `butter`, and 10 to 60 ns per channel with 100-element arrays. A 1024-point STFT frame takes 18 µs.
+
+Everything runs in C++. A siglua call is a single function call for the Lua VM, however much work it does. This matters wherever Lua code runs under an instruction budget, as in the MADS dashboard, which stops a script that runs more than about a million Lua instructions in one call.
+
+## Using siglua {#using}
+
+| Where | How |
+|-------|-----|
+| MADS dashboard | Built in: every script has the global `sig` (see [MADS dashboard](dashboard.qmd)) |
+| Stock Lua 5.4 or 5.5 | `local sig = require "siglua"`, with `siglua.so` on `package.cpath` (see [Building](index.qmd#building)) |
+| Your own C/C++ host | Link `siglua_lua`, then `luaL_requiref(L, "sig", luaopen_siglua, 1); lua_pop(L, 1);` |
+| C++ without Lua | Use the core classes in `include/siglua/*.hpp` directly |

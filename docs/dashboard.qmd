@@ -1,0 +1,247 @@
+---
+title: "MADS dashboard"
+description: "Recipes for siglua scripts in the MADS dashboard"
+---
+
+The [MADS dashboard](https://github.com/mads-net/mads_dashboard) has siglua built in (since its commit
+`741d755`, "Integrated siglua library"). Every dashboard script sees the global `sig`, with the same API
+as everywhere else, so a script can filter, detect and transform the live data of any field. This page
+recaps the script contract, gives four ready-made scripts with a simulated run each, then smaller recipes
+for common needs, and finally explains the instruction budget that makes siglua useful there.
+
+## sig in the dashboard
+
+A script is a small Lua file run on **one field** of a topic (right-click the field in the Sources tree,
+**Run script**). The full contract is in the
+[dashboard scripts README](https://github.com/mads-net/mads_dashboard/blob/main/share/scripts/README.md).
+In short:
+
+- `accepts` (optional) is a kind or a list of kinds: `"number"`, `"bool"`, `"string"`, `"array"`, `"matrix"`.
+- `process(x, t)` is called for every message that has the field. `x` is the value, `t` the sample time in
+  UTC seconds since the epoch (the dashboard's time base, the same as `sig.time("...Z")`).
+- `process` returns a table of named fields, each a keypath of the derived topic
+  `~<script>:<topic>.<field>`, or `nil` to emit nothing (decimation). Any other value is emitted as `value`.
+- State lives in variables outside `process`. Each run of a script has its own copy.
+- `print()` shows its last line under the run in the Scripts panel.
+- No `require`, no `io`. A call longer than about a million Lua instructions stops the run.
+
+**Create siglua objects outside `process()`.** An object holds the state of a filter, a window or a
+detector; building one inside `process` would reset it at every message and cost an allocation each time.
+Create it once at the top of the script, call `push` inside.
+
+**A shape change restarts the object.** An object adapts to the shape of the first value it receives
+(number, array of n, matrix). If a field later changes length (a sensor adds an axis), the object
+restarts from a fresh state with the new shape instead of failing. An empty array is an error: guard
+with `if #x == 0 then return nil end` when a field can be empty. See
+[channels](concepts.qmd#channels) and [errors](concepts.qmd#errors). The recipe below shows it.
+
+Objects take the dashboard's `t` where they are time-aware ([time](concepts.qmd#time)): pass `t` to
+`push` for `lowpass`, `deriv`, `peaks`, `schmitt`, `zerocross`, `resample`, `rate`. Objects that only
+take `fs` (butterworth, FIR, statistics) assume a regular sample rate: set `fs` to the field's real rate.
+
+## Ready-made scripts
+
+The four scripts below are in the siglua repository, folder `examples/`. Copy one to your scripts folder,
+adjust the settings at its top, and run it on a field. For each, the page shows the code and a simulated
+run: the script is loaded as the dashboard loads it and fed a synthetic signal, timestamps in UTC seconds.
+
+### Drift and low-pass: `butter_drift.lua`
+
+{{< include _gen/scripts/butter_drift.md >}}
+
+Run it on a **number or array** field sampled at `fs` Hz. Plot `lp` in a **Time series** together with the
+raw field, and `p` and `drifted` in a second Time series. `p` is the p-value of a t-test on the
+recent samples against the running mean: a small `p` (and `drifted = 1`) means the level moved.
+Tune `fc` (low-pass cutoff, Hz), `fs` (must be the field's real rate), `bufpow` (buffer of $2^{\text{bufpow}}$ samples; see [statistics](statistics.qmd)) and `alpha` (test level).
+On an array, `lp` is an array and `p`, `drifted` are arrays: one per element.
+
+{{< include _gen/dashboard/butter_drift_run.md >}}
+
+```{ojs}
+//| echo: false
+bd = FileAttachment("_data/dashboard/butter_drift_run.csv").csv({typed: true})
+Plot.plot({
+  height: 240, grid: true, color: {legend: true},
+  x: {label: "t (s)"}, y: {label: null},
+  marks: [
+    Plot.line(bd.flatMap(d => ["raw", "lp"].map(k => ({t: d.t, series: k, v: d[k]}))),
+              {x: "t", y: "v", stroke: "series"})
+  ]
+})
+```
+
+The drift starts at 6 s; `p` falls below any usual threshold within a second. Note that a detector on a
+strongly oscillating raw value flags drift often (the test sees the oscillation as a level change), so
+run it on a signal whose slow component is what you care about, or on `lp`.
+
+### Spectrogram: `waterfall.lua`
+
+{{< include _gen/scripts/waterfall.md >}}
+
+Run it on a **number** field and show `waterfall` in a **Heatmap**: each row is the spectrum in dB of the
+last 128 samples (Hann window), a new row every 16 samples, 64 rows kept. Tune `n` (frequency
+resolution against time resolution), `hop` (how often a row is added), `ROWS` (history length). The
+script does not set `fs`, so the bin frequencies are in cycles per sample; the heatmap axis is the bin
+index. Add `fs = <rate>` to the `stft` options if you want Hz, which only matters if you use `s.f`.
+
+{{< include _gen/dashboard/waterfall_run.md >}}
+
+The chirp goes through 118 frames in 2000 samples (the first after 128 samples, then every 16).
+The last row, plotted:
+
+```{ojs}
+//| echo: false
+wf = FileAttachment("_data/dashboard/waterfall_run.csv").csv({typed: true})
+Plot.plot({
+  height: 220, grid: true,
+  x: {label: "frequency (cycles/sample)"}, y: {label: "dB"},
+  marks: [Plot.line(wf, {x: "f", y: "db"})]
+})
+```
+
+### Vibration monitor: `vibration.lua`
+
+{{< include _gen/scripts/vibration.md >}}
+
+Run it on a **3-axis array** field (accelerometer). Plot `norm` and `rms` in a **Time series**, `peak_f`
+in another Time series (it appears after the first full 256-sample segment, 2.56 s at 100 Hz) and `alarm`
+as steps. Tune `fs`, the RMS window (`mstats n`), the Welch segment (`n`, sets frequency resolution
+$f_s/n$) and the CUSUM `k` and `h`. `k` and `h` are in the units of the signal (here, of `norm`): the
+defaults suit a signal of order 1, so set them to a fraction and a few multiples of the shift you want to detect.
+
+{{< include _gen/dashboard/vibration_run.md >}}
+
+```{ojs}
+//| echo: false
+vb = FileAttachment("_data/dashboard/vibration_run.csv").csv({typed: true})
+Plot.plot({
+  height: 240, grid: true, color: {legend: true},
+  x: {label: "t (s)"}, y: {label: null},
+  marks: [
+    Plot.line(vb.flatMap(d => ["norm", "rms"].map(k => ({t: d.t, series: k, v: d[k]}))),
+              {x: "t", y: "v", stroke: "series"})
+  ]
+})
+```
+
+The 1.5 g offset at 6 s raises `norm` and `rms`; the CUSUM raises `alarm` right after the step (first at
+6.04 s). The 12 Hz tone is found by `peak_f` (12.04 Hz, parabolic interpolation between 0.39 Hz bins) until
+the step; the step itself leaks low-frequency energy into the Welch average, so `peak_f` then jumps to
+0.33 Hz. If shocks are expected, ignore `peak_f` while `alarm` is set.
+
+### Events: `events.lua`
+
+{{< include _gen/scripts/events.md >}}
+
+Run it on a **number** field. Plot `freq` in a **Time series**, and `peak` and `state` in another.
+`peak` is `+1` or `-1` for one sample when a peak or a valley is confirmed, 0 otherwise; `state` is the
+Schmitt trigger. Tune `delta` (the signal must reverse by this much to confirm an extremum) and `lo`, `hi`
+(thresholds, with hysteresis) to the amplitude of your signal, and `hyst` of the zero crossing to its noise.
+Here the amplitude is 1, so `delta = 0.5` and `lo, hi = -0.3, 0.3` fit.
+
+{{< include _gen/dashboard/events_run.md >}}
+
+```{ojs}
+//| echo: false
+ev = FileAttachment("_data/dashboard/events_run.csv").csv({typed: true})
+Plot.plot({
+  height: 240, grid: true, color: {legend: true},
+  x: {label: "t (s)"}, y: {label: null},
+  marks: [
+    Plot.line(ev.flatMap(d => ["x", "freq"].map(k => ({t: d.t, series: k, v: d[k]}))),
+              {x: "t", y: "v", stroke: "series"})
+  ]
+})
+```
+
+`freq` is NaN until two rising edges have been seen (about 1.2 s here); the dashboard receives that NaN, so
+expect a gap at the start of the plot. Peaks are confirmed one `delta` after the extremum, hence the
+`peak` pulses at 0.21 s for a maximum at 0.125 s.
+
+## More recipes
+
+Each recipe is a complete dashboard script (`accepts` and `process`); the lines after it, hidden here,
+only drive it with synthetic data to show the result. Paste the script, not the driver.
+
+### Decimation: compute every sample, emit every tenth {#decimate}
+
+A filter must see every sample, but a plot rarely needs them all. Returning `nil` emits nothing: no
+message, no point. A counter outside `process` chooses when to emit.
+
+{{< include _gen/dashboard/decimate.md >}}
+
+Do not skip the `push` instead of the output: the filter would run on a decimated signal with the wrong
+`fs`. Cheap alternative for statistics: push every sample into a `sig.mstats`, and emit its mean every N.
+
+### Per-axis filter on an array, and the norm {#axes}
+
+A siglua object given an array treats each element as an independent channel, so one filter does three
+axes in one C call, with no Lua loop. `sig.norm` gives the length of the filtered vector.
+
+{{< include _gen/dashboard/axes_norm.md >}}
+
+The last lines show the shape rule: after three axes, a two-element array restarts the filter, so the
+first output of the new shape is the input itself (no transient, [concepts](concepts.qmd#channels)).
+
+### Spectrum for the XY curve view {#spectrum}
+
+The XY curve view plots a field that is a table `{x = ..., y = ...}`. `sig.stft` returns a frame of
+`{f, amp}` every `hop` samples; `push` returns it only when a frame completes and `get()` returns the
+latest one, so `process` returns `nil` in between.
+
+{{< include _gen/dashboard/spectrum_xy.md >}}
+
+```{ojs}
+//| echo: false
+sp = FileAttachment("_data/dashboard/spectrum_xy.csv").csv({typed: true})
+Plot.plot({
+  height: 220, grid: true,
+  x: {label: "f (Hz)"}, y: {label: "amplitude"},
+  marks: [Plot.line(sp, {x: "f", y: "amp"})]
+})
+```
+
+The 2 and 1 amplitude tones at 10 and 25 Hz appear with the Hann window's amplitude loss (about 1.8 for
+2 at 10.16 Hz, the nearest bin); `sig.peakfreq` corrects it by interpolation (10.02 Hz, 1.91). The
+dashboard itself has `dash.fft` for the same view; the `sig.stft` version is incremental and runs in C++.
+
+### Timestamps: the data's own time or the dashboard's {#timestamps}
+
+`t` is the time the dashboard assigns to the message (its timecode). Some devices also send their own
+time as an ISO string in a `$date` field. Run a script on that field: `x` is the string, and `sig.time(x)`
+parses it (offsets such as `+02:00` are honoured, no zone means UTC; `nil` if it is not a date-time).
+Comparing the two gives the transport latency, and `sig.rate` estimates the true sample rate and jitter
+from the device times, which is what you want when feeding `fs` to a filter.
+
+{{< include _gen/dashboard/timestamps.md >}}
+
+For irregular data, pass the device time as `t` to the time-aware objects (`lowpass`, `deriv`, ...)
+rather than relying on the dashboard's `t`: they are exact for irregular spacing.
+
+## Performance and budget
+
+All `sig` calls run in C++. A script call is limited to about one million **Lua instructions**, and every
+call of a siglua method counts as a single instruction (one C call), whatever work it does inside. That
+is what the library is for: the same filter written in Lua costs tens of instructions per sample and
+channel; with siglua it costs one, for a whole array.
+
+Measured with `bench/bench.lua` (per pushed sample, one channel and 100 channels in one array):
+
+| Object | 1 channel | per channel, 100 channels |
+|---|---|---|
+| `sig.stats()` | ~36 ns | ~11 ns |
+| `sig.butter` order 4 | ~34 ns | ~10 ns |
+| `sig.median{n = 31}` | ~88 ns | ~44 ns |
+| `sig.stft` frame, n = 1024 | ~18 µs per frame | |
+
+At 1 kHz a Butterworth on 100 channels costs about 1 ms of CPU per second. The numbers include the Lua call.
+
+Guidelines:
+
+- Replace Lua loops over array elements with element-wise objects: a `for` over 1000 values costs thousands
+  of instructions and can hit the budget by itself, while `lp:push(x)` on the same array is one.
+- Build tables outside `process`, and avoid per-message string formatting.
+- Heavy work (an FFT frame, a Welch segment) is done only when a frame completes; the cost is spread over
+  `hop` messages. Keep `n` and `hop` reasonable for the message rate.
+- Check the budget by running the script in the dashboard on the real field: an error in the Scripts
+  panel stops the run until you tick it again.

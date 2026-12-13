@@ -84,7 +84,7 @@ class Drift {
 public:
   explicit Drift(unsigned bufpow = 4, double alpha = 0.01, bool auto_reset = false);
   double push(double x, double = NAN);
-  void restart(); ///< rs_reset: mean = last sample, count = 1
+  void restart(); ///< rs_reset: mean = last sample, count = 1, p = 0.5
   double count() const { return double(_n); }
   double mean() const { return _n ? _mean : NAN; }
   double stdev() const { return _n > 1 ? std::sqrt(_m2 / double(_n - 1)) : NAN; }

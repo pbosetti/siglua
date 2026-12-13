@@ -1,0 +1,229 @@
+---
+title: "Events, time and vectors"
+description: "Peak and edge detection, ISO 8601 time, rate estimation, resampling and vector helpers"
+---
+
+This page covers the objects that turn a stream into discrete events (peaks, threshold crossings), the helpers that deal with timestamps (parsing, rate estimation, resampling to a uniform grid) and three stateless vector functions.
+
+All objects follow the common conventions: `push` accepts a number, an array or a matrix and processes each element as an independent [channel](concepts.qmd#channels); the optional time argument `t` follows the [time](concepts.qmd#time) rules; invalid options and inputs raise [errors](concepts.qmd#errors). Every object has `reset()`, which restores the fresh state (options are kept).
+
+| Function | Purpose |
+|---|---|
+| [`sig.peaks`](#sig-peaks) | Confirmed maxima and minima (peak/valley detection) |
+| [`sig.schmitt`](#sig-schmitt) | Threshold with hysteresis, edges, crossing time and frequency |
+| [`sig.zerocross`](#sig-zerocross) | Level crossing with optional hysteresis (a Schmitt trigger) |
+| [`sig.time`](#sig-time) | ISO 8601 string to seconds |
+| [`sig.rate`](#sig-rate) | Sample rate and jitter from timestamps |
+| [`sig.resample`](#sig-resample) | Irregular stream to a uniform grid |
+| [`sig.norm`, `sig.dot`, `sig.cross`](#sig-vectors) | Vector helpers |
+
+## `sig.peaks{delta, fs}` {#sig-peaks}
+
+Streaming peak and valley detector (Billauer's *peakdet*). It tracks the running maximum and minimum. A maximum is **confirmed** only once the signal has fallen more than `delta` below it, and a minimum once the signal has risen more than `delta` above it. Peaks and valleys therefore alternate, and detection is delayed: the push that reports a peak happens after the peak itself. The getters give the extremum's own time and value, not those of the confirming sample.
+
+**Options**
+
+| Option | Default | Meaning |
+|---|---|---|
+| `delta` | required | Minimum excursion (> 0) to confirm an extremum. Noise smaller than `delta` is ignored. |
+| `fs` | `1` | Sample rate used to build the clock when `push` has no `t`. |
+
+**`push(x [, t])`** returns `+1` when a peak was confirmed by this sample, `-1` for a valley, `0` otherwise. `t` is optional: without it the sample clock starts at 0 and advances by `1/fs`.
+
+**Methods**
+
+| Method | Returns |
+|---|---|
+| `peak()` | Value of the last confirmed peak |
+| `peak_t()` | Time of the last confirmed peak |
+| `valley()` | Value of the last confirmed valley |
+| `valley_t()` | Time of the last confirmed valley |
+| `reset()` | Restarts detection |
+
+The getters return `nil` before the first push and NaN until the first peak (valley) is confirmed. The signal below is a noisy 0.8 Hz sine; dots mark the confirmed peaks and valleys at their own times.
+
+{{< include _gen/events/peaks_sine.md >}}
+
+```{ojs}
+//| echo: false
+pk_signal = FileAttachment("_data/events/peaks_sine-signal.csv").csv({typed: true})
+pk_peaks = FileAttachment("_data/events/peaks_sine-peaks.csv").csv({typed: true})
+pk_valleys = FileAttachment("_data/events/peaks_sine-valleys.csv").csv({typed: true})
+Plot.plot({
+  height: 260, grid: true,
+  x: {label: "t (s)"}, y: {label: null},
+  marks: [
+    Plot.line(pk_signal, {x: "t", y: "x", stroke: "#888"}),
+    Plot.dot(pk_peaks, {x: "t", y: "x", fill: "#d62728", r: 5}),
+    Plot.dot(pk_valleys, {x: "t", y: "x", fill: "#1f77b4", r: 5})
+  ]
+})
+```
+
+Notes:
+
+- The first extremum is only reported once the signal has moved `delta` from the initial range; a signal that never moves by `delta` produces no event.
+- Choose `delta` above the noise peak-to-peak amplitude and below the smallest real excursion.
+- Cost is O(1) per sample.
+
+## `sig.schmitt{lo, hi, fs}` {#sig-schmitt}
+
+A threshold detector with hysteresis. The state goes to 1 when $x > hi$ and returns to 0 when $x < lo$; between the two thresholds it keeps its value, which suppresses chatter from noise around a single threshold.
+
+**Options**
+
+| Option | Default | Meaning |
+|---|---|---|
+| `lo` | required | Lower threshold |
+| `hi` | required | Upper threshold, must satisfy `lo <= hi` |
+| `fs` | `1` | Sample rate for the clock when `push` has no `t` |
+
+**`push(x [, t])`** returns the state, 1 or 0. The **first sample** sets the state from $x > (lo + hi)/2$ and produces no edge.
+
+**Methods**
+
+| Method | Returns |
+|---|---|
+| `state()` | Current state, 1 or 0 |
+| `edge()` | Result of the last push: `+1` rising, `-1` falling, `0` none |
+| `count()` | Number of edges so far (rising and falling) |
+| `t()` | Time of the last edge, the threshold crossing interpolated linearly between the two samples (NaN before the first edge) |
+| `freq()` | $1/\Delta t$ between the last two rising edges' crossing times (NaN until two rising edges) |
+| `reset()` | Restarts, forgetting the state |
+
+The example compares a Schmitt trigger (0.4 / 0.6) with a plain threshold at 0.5 on a slow, noisy signal. Edges are counted for both; the plot shows the signal (top) and the two outputs offset below it (Schmitt, then plain).
+
+{{< include _gen/events/schmitt_chatter.md >}}
+
+```{ojs}
+//| echo: false
+sc_data = FileAttachment("_data/events/schmitt_chatter.csv").csv({typed: true})
+Plot.plot({
+  height: 280, grid: true, color: {legend: true},
+  x: {label: "t (s)"}, y: {label: null},
+  marks: [
+    Plot.line(sc_data.flatMap(d => ["x", "schmitt", "plain"].map(k => ({t: d.t, series: k, v: d[k]}))),
+              {x: "t", y: "v", stroke: "series"})
+  ]
+})
+```
+
+Notes:
+
+- Crossing times are interpolated, so `t()` and `freq()` have a resolution much finer than the sample period.
+- `freq()` is the period between rising edges only, so it is meaningful for periodic signals; it needs at least two rising edges.
+- With `lo == hi` it is a plain level-crossing detector.
+
+## `sig.zerocross{level, hyst, fs}` {#sig-zerocross}
+
+A [Schmitt trigger](#sig-schmitt) with `lo = level - hyst` and `hi = level + hyst`. It has the same `push`, methods and first-sample rule (the first state is $x > level$).
+
+| Option | Default | Meaning |
+|---|---|---|
+| `level` | `0` | Crossing level |
+| `hyst` | `0` | Half-width of the hysteresis band, must be >= 0 |
+| `fs` | `1` | Sample rate for the clock when `push` has no `t` |
+
+The methods are those of `sig.schmitt`: `state`, `edge`, `count`, `t`, `freq`, `reset`. The example estimates the frequency of a noisy sine from irregular timestamps; the hysteresis band avoids spurious crossings caused by the noise at the zero crossing.
+
+{{< include _gen/events/zerocross_freq.md >}}
+
+::: {.callout-tip}
+Use a `hyst` larger than the noise amplitude and smaller than the signal amplitude. With `hyst = 0`, noise near the level produces extra edge pairs and a wrong `freq()`.
+:::
+
+## `sig.time(t)` {#sig-time}
+
+Converts a time to seconds since the Unix epoch (UTC). Stateless.
+
+- A **number** is returned unchanged.
+- A **string** is parsed as an ISO 8601 date-time `YYYY-MM-DD<sep>hh:mm:ss[.fff][zone]`:
+    - the separator is `T`, `t` or a space;
+    - seconds may have a fractional part;
+    - the zone is `Z`, `+hh:mm`, `-hh:mm`, `+hhmm` or `-hhmm` (the offset is subtracted to obtain UTC); **no zone means UTC**;
+    - the date and `hh:mm:ss` parts are required (a date alone is not a date-time).
+- Anything else (an unparsable string, other types) gives `nil`.
+
+These are the same rules as the MADS dashboard's time parser. Every `push(x, t)` of the time-aware objects (`ewma` in `tau` mode, `lowpass`, `highpass`, `deriv`, `integ`, [`peaks`](#sig-peaks), [`schmitt`](#sig-schmitt), [`zerocross`](#sig-zerocross), [`rate`](#sig-rate), [`resample`](#sig-resample)) accepts such a string in place of a number; there is no need to call `sig.time` first.
+
+{{< include _gen/events/time_parse.md >}}
+
+Note that results are doubles, so large epoch values print with limited digits: format them (`string.format("%.3f", t)`) when fractions matter.
+
+## `sig.rate{alpha}` {#sig-rate}
+
+Estimates the sample rate and its jitter from a stream of timestamps. The period is tracked with an exponentially weighted mean $\bar{dt}$ ($\alpha$ weights the newest period; the first period initialises the mean) together with its exponentially weighted variance, so the estimate follows slow rate changes.
+
+| Option | Default | Meaning |
+|---|---|---|
+| `alpha` | `0.05` | Smoothing factor in (0, 1]; smaller is smoother |
+
+**`push(t)`** takes a time (a number or an ISO 8601 string, required) and returns the estimated rate $f_s = 1/\bar{dt}$, or NaN until one period has been measured (the first push). Times that are not greater than the latest time are ignored.
+
+| Method | Returns |
+|---|---|
+| `fs()` | Estimated rate (Hz); NaN before the second timestamp |
+| `dt()` | Estimated period (s) |
+| `jitter()` | Standard deviation of the period (s) |
+| `count()` | Number of periods measured (pushes minus 1, ignoring non-increasing times) |
+| `reset()` | Forgets everything |
+
+{{< include _gen/events/rate_jitter.md >}}
+
+The timestamps above are uniform in $\pm 2$ ms, so the period standard deviation is about $4\,\text{ms}\cdot\sqrt{2/12}\approx 1.6$ ms, as reported. `rate` takes no data, only times; it works on a single channel.
+
+## `sig.resample{fs, method, maxgap}` {#sig-resample}
+
+Resamples an irregular stream to the uniform grid $t_k = k/f_s$ (grid points are multiples of $1/f_s$ on the absolute time axis, so two resamplers with the same `fs` produce aligned grids).
+
+| Option | Default | Meaning |
+|---|---|---|
+| `fs` | required | Output rate (> 0) |
+| `method` | `"linear"` | `"linear"` interpolates between the previous and the current sample; `"hold"` repeats the previous sample until the next one (zero-order hold; a grid point exactly on a sample takes that sample) |
+| `maxgap` | `1000` | A gap longer than `maxgap` output samples restarts the grid at the new sample, instead of emitting a flood of points (must be >= 1) |
+
+**`push(x, t)`** requires `t` (a number or an ISO 8601 string). It returns `nil` when no grid point falls in $(t_{prev}, t]$, otherwise a table `{t = {...}, x = {...}}` with one or more grid times and, in `x`, one value per time, shaped like the input (a number, an array for array input, a matrix for matrix input). So several samples can come out of one push after a gap, and none after a quick one.
+
+Behaviour:
+
+- The first sample starts the grid at the first multiple of $1/f_s$ not before it. Interpolation needs a previous sample, so the first push can emit that sample only if it lies exactly on the grid.
+- Samples with a time not greater than the previous one (repeated or out of order) are dropped, returning `nil`.
+- A change of input shape restarts the resampler. `reset()` restarts it explicitly.
+
+{{< include _gen/events/resample_irregular.md >}}
+
+```{ojs}
+//| echo: false
+rs_raw = FileAttachment("_data/events/resample_irregular-raw.csv").csv({typed: true})
+rs_grid = FileAttachment("_data/events/resample_irregular-grid.csv").csv({typed: true})
+Plot.plot({
+  height: 260, grid: true,
+  x: {label: "t (s)"}, y: {label: null},
+  marks: [
+    Plot.line(rs_grid, {x: "t", y: "x", stroke: "#1f77b4"}),
+    Plot.dot(rs_raw, {x: "t", y: "x", fill: "#d62728", r: 4})
+  ]
+})
+```
+
+Red dots are the raw irregular samples, the blue line is the 20 Hz resampled stream. The hold example at the end uses a two-channel input: the 2.5 s push emits grid times 1 and 2, both holding the previous sample.
+
+::: {.callout-note}
+Linear interpolation delays the output by up to one input interval, because a grid point is produced only when a later sample arrives.
+:::
+
+## `sig.norm(v)`, `sig.dot(a, b)`, `sig.cross(a, b)` {#sig-vectors}
+
+Stateless vector helpers on plain arrays of numbers.
+
+| Function | Returns |
+|---|---|
+| `sig.norm(v)` | Euclidean norm $\sqrt{\sum v_i^2}$ of an array of any length |
+| `sig.dot(a, b)` | Dot product $\sum a_i b_i$; the arrays must have the same length |
+| `sig.cross(a, b)` | Cross product, a 3-array; both arguments must have length 3 |
+
+Wrong lengths or non-numeric elements raise an error.
+
+{{< include _gen/events/vectors_tilt.md >}}
+
+The tilt is the angle between the measured acceleration (gravity at rest) and the device z axis: $\theta = \arccos\frac{a\cdot g}{\lVert a\rVert\,\lVert g\rVert}$. For streaming data, combine with a [filter](filters.qmd) on each axis first, since the formula assumes the device is not accelerating.
