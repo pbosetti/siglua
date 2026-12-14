@@ -42,7 +42,9 @@ public:
   void push(double va, double vb, double vc);
   double theta() const { return _cur; } ///< phase at the last sample, [0, 2 pi)
   double step() const { return _step; } ///< phase advance since the previous sample
-  double freq() const;                  ///< instantaneous frequency, Hz
+  /// Frequency, Hz, averaged over the last nominal cycle (round(fs / f0)
+  /// samples): the average removes the loop's harmonic ripple.
+  double freq() const;
   double amp() const { return _amp; }   ///< positive-sequence peak amplitude
   double amp_neg() const { return _amp_neg; } ///< negative-sequence peak amplitude
   /// Freezes the frequency (no phase-error feedback), e.g. on loss of voltage.
@@ -61,6 +63,9 @@ private:
   double _theta = 0, _cur = 0, _step = 0, _amp = 0, _amp_neg = 0;
   bool _hold = false;
   Sogi _sa, _sb;
+  std::vector<double> _ring; // loop frequency (rad/s) over the last nominal cycle
+  std::size_t _ri = 0;
+  double _rsum = 0;
 };
 
 struct GridConfig {
@@ -141,11 +146,9 @@ private:
   Hist _h[4];
   int _hn = 0, _m = -1; // _m < 0: first interval not yet seen
   long _npts = 0;       // resampled points stored since restart
-  // Resampling phase: PLL phase advance averaged over one nominal cycle (no
+  // Resampling phase: advances at the cycle-averaged PLL frequency (no
   // harmonic ripple), pulled slowly towards the PLL phase.
-  std::vector<double> _wring;
-  std::size_t _wi = 0;
-  double _wsum = 0, _phase = 0;
+  double _phase = 0;
   bool _partial = true, _swap = false, _hold = false;
   double _aref = 0, _tstart = NAN, _fgood = NAN;
   long _negcount = 0;

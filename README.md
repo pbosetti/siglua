@@ -121,7 +121,7 @@ Phase order everywhere: a, b, c (arrays index 1, 2, 3). Chunk input (`pll`, `gri
 | `sig.park(abc, theta [, mode])` | `{d, q, zero}`; for va = A cos(theta), balanced abc: d = A, q = 0 |
 | `sig.ipark(dq0, theta [, mode])` | `{a, b, c}` |
 | `sig.pq(v, i)` | p, q (two numbers), instantaneous (Akagi); balanced sinusoids: 3 Vrms Irms sin(phi) for q |
-| `sig.pll{fs=, f0=50, bw=20, layout="phases"}` | DSOGI-PLL; push(sample or chunk) returns the frequency (Hz); getters theta, freq, amp, amp_neg (nil before the first push); `reset()` |
+| `sig.pll{fs=, f0=50, bw=20, layout="phases"}` | DSOGI-PLL; push(sample or chunk) returns the frequency (Hz); getters theta, freq (averaged over one nominal cycle), amp, amp_neg (nil before the first push); `reset()` |
 | `sig.grid{fs=, f0=50, vnom=nil, currents=false, harmonics=40, hwin=round(0.2 f0), bw=20, layout="phases", sag=0.9, swell=1.1, interruption=0.1, hyst=0.02}` | power-quality analyser (DSOGI-PLL, synchronous resampling at 128 points per cycle, FFT per cycle). `push(x [, t])` returns true when a cycle completed; `get()` per-cycle table (f, rocof, locked, rotation, v_rms, v_ll, urms_half, v_mag, v_ang, v_seq, v_unb, v_unb0, v_thd; with currents also i_*, p, q, s, pf, dpf, p_tot, q_tot, s_tot, pf_tot); `harmonics()` RMS per order over hwin cycles; `events()` sag/swell/interruption (IEC 61000-4-30, needs vnom), cleared by the call; `inst()` instantaneous p and q of the last push; `reset()` |
 
 ## Realtime notes

@@ -99,14 +99,18 @@ Pll::Pll(double fs, double f0, double bw) {
   const double wn = kTwoPi * bw;
   _kp = 2 * 0.7071067811865476 * wn;
   _ki = wn * wn;
+  _ring.assign(std::size_t(std::max(1L, std::lround(fs / f0))), _w0);
+  _rsum = _w0 * double(_ring.size());
 }
 
-double Pll::freq() const { return _w / kTwoPi; }
+double Pll::freq() const { return _rsum / double(_ring.size()) / kTwoPi; }
 
 void Pll::freeze(double f) {
   _hold = true;
   _w = std::clamp(kTwoPi * f, 0.5 * _w0, 1.5 * _w0);
   _integ = std::clamp(_w - _w0, -0.5 * _w0, 0.5 * _w0);
+  std::fill(_ring.begin(), _ring.end(), _w); // no ring-down in the average
+  _rsum = _w * double(_ring.size());
 }
 
 void Pll::push(double va, double vb, double vc) {
@@ -129,6 +133,13 @@ void Pll::push(double va, double vb, double vc) {
     _integ = std::clamp(_integ + _ki * e * _T, -0.5 * _w0, 0.5 * _w0);
   _w = std::clamp(_w0 + _kp * e + _integ, 0.5 * _w0, 1.5 * _w0);
   _theta = wrap(_theta + _w * _T);
+  _rsum += _w - _ring[_ri];
+  _ring[_ri] = _w;
+  if (++_ri == _ring.size()) { // recompute against rounding drift
+    _ri = 0;
+    _rsum = 0;
+    for (double w : _ring) _rsum += w;
+  }
 }
 
 // ---------------------------------------------------------------- Grid
@@ -155,8 +166,6 @@ const GridConfig &validated(const GridConfig &c) {
 Grid::Grid(const GridConfig &c)
     : _c(validated(c)), _pll(_c.fs, _c.f0, _c.bw), _clk{1 / _c.fs}, _fft(kM) {
   if (_c.hwin == 0) _c.hwin = std::max(1, int(std::lround(0.2 * _c.f0)));
-  _wring.resize(std::size_t(std::lround(_c.fs / _c.f0)));
-  restart();
 }
 
 void Grid::reset() {
@@ -182,9 +191,6 @@ void Grid::restart() {
   std::fill(&_hacc[0][0], &_hacc[0][0] + 6 * GridResult::kMaxH, 0.0);
   _hcount = 0;
   _fn = 0;
-  std::fill(_wring.begin(), _wring.end(), kTwoPi * _c.f0 / _c.fs);
-  _wsum = kTwoPi * _c.f0 / _c.fs * double(_wring.size());
-  _wi = 0;
   _in_sag = _in_swell = _sag_int = false;
 }
 
@@ -230,15 +236,7 @@ bool Grid::push(const double *v, const double *i, double t) {
     _phase = wrap(_phase + _pll.step());
     h.phi = (&h - 1)->phi + _pll.step();
   } else {
-    const std::size_t W = _wring.size();
-    _wsum += _pll.step() - _wring[_wi];
-    _wring[_wi] = _pll.step();
-    if (++_wi == W) { // recompute against rounding drift
-      _wi = 0;
-      _wsum = 0;
-      for (double w : _wring) _wsum += w;
-    }
-    double d = _wsum / double(W);
+    double d = kTwoPi * _pll.freq() * _clk.period;
     d += std::remainder(_pll.theta() - (_phase + d), kTwoPi) * (_clk.period / 0.05);
     _phase = wrap(_phase + d);
     h.phi = (&h - 1)->phi + d;

@@ -765,8 +765,9 @@ TEST_CASE("Pll locks to 50.3 Hz with a 5% 5th harmonic") {
     }
   }
   CHECK(std::abs(sf / cnt - f) < 1e-3);
+  CHECK(std::abs(pll.freq() - f) < 2e-3); // freq() is cycle-averaged: no harmonic ripple
   CHECK(std::abs(sa / cnt - A) < 1e-3 * A);
-  // amp_neg < 0.5% of amp is not met: the 5th harmonic leaks 0.85% (see report); only check it stays small
+  // amp and amp_neg are instantaneous: the negative-sequence 5th harmonic leaks ~0.85% into amp_neg
   CHECK(sn / cnt < 0.02 * sa / cnt);
 }
 

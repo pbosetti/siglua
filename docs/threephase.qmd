@@ -71,12 +71,12 @@ A DSOGI-PLL (double second-order generalised integrator): two SOGIs, tuned to th
 | Getter | Returns |
 |---|---|
 | `theta()` | Phase of the positive sequence of $v_a$ at the last sample, in $[0, 2\pi)$ (cosine reference: $v_a = A\cos\theta$) |
-| `freq()` | Frequency, Hz |
+| `freq()` | Frequency, Hz, averaged over the last nominal cycle (`round(fs / f0)` samples) |
 | `amp()` | Positive-sequence peak amplitude |
 | `amp_neg()` | Negative-sequence peak amplitude |
 | `reset()` | Back to the initial state |
 
-The getters are `nil` before the first push. The loop settles in about 0.1 to 0.2 s.
+The getters are `nil` before the first push. The frequency is the loop frequency averaged over one nominal cycle: the average removes the ripple that harmonics and unbalance leave in the loop (a 5% fifth harmonic gives ±0.16 Hz instantaneous, ±0.001 Hz averaged) at the cost of one cycle of delay. After a frequency step it settles to within 0.01 Hz in about 0.2 s. `amp()` and `amp_neg()` are instantaneous.
 
 {{< include _gen/threephase/pll_step.md >}}
 
@@ -90,7 +90,7 @@ Plot.plot({
 })
 ```
 
-The estimate reads 50.98 Hz 0.1 s after the step and 50.97 Hz at the end, within the noise of the 51 Hz truth; the loop bandwidth trades speed for noise. `amp_neg` stays near zero for a balanced set.
+The estimate reads 51.08 Hz 0.1 s after the step (the loop overshoots slightly) and 51.008 Hz at the end, against the 51 Hz truth; the loop bandwidth trades speed for noise. `amp_neg` stays near zero for a balanced set.
 
 ## `sig.grid{...}` {#sig-grid}
 
