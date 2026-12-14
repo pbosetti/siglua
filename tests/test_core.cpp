@@ -536,3 +536,139 @@ TEST_CASE("Resampler") {
     for (double t : t2) CHECK(t >= 5.0 - 1e-12); // nothing interpolated across the restart
   }
 }
+
+// ---------------------------------------------------------------- Acf / pacf / Autocorr
+namespace {
+std::vector<double> naive_acf(const std::vector<double> &x) {
+  const std::size_t n = x.size();
+  const double m = std::accumulate(x.begin(), x.end(), 0.0) / double(n);
+  std::vector<double> c(n, 0.0);
+  for (std::size_t k = 0; k < n; ++k)
+    for (std::size_t t = 0; t + k < n; ++t) c[k] += (x[t] - m) * (x[t + k] - m);
+  for (std::size_t k = 1; k < n; ++k) c[k] /= c[0];
+  c[0] = 1.0;
+  return c;
+}
+
+std::vector<double> run_pacf(const std::vector<double> &r) {
+  const std::size_t ml = r.size() - 1;
+  std::vector<double> phi(ml + 1), work(2 * (ml + 1));
+  pacf(r.data(), ml, phi.data(), work.data());
+  return phi;
+}
+
+// Solve the k x k Toeplitz Yule-Walker system by Gaussian elimination; returns the last coefficient.
+double yw_last(const std::vector<double> &r, std::size_t k) {
+  std::vector<std::vector<double>> a(k, std::vector<double>(k + 1));
+  for (std::size_t i = 0; i < k; ++i) {
+    for (std::size_t j = 0; j < k; ++j) a[i][j] = r[i > j ? i - j : j - i];
+    a[i][k] = r[i + 1];
+  }
+  for (std::size_t c = 0; c < k; ++c) {
+    std::size_t p = c;
+    for (std::size_t i = c + 1; i < k; ++i)
+      if (std::abs(a[i][c]) > std::abs(a[p][c])) p = i;
+    std::swap(a[c], a[p]);
+    for (std::size_t i = c + 1; i < k; ++i) {
+      const double f = a[i][c] / a[c][c];
+      for (std::size_t j = c; j <= k; ++j) a[i][j] -= f * a[c][j];
+    }
+  }
+  std::vector<double> x(k);
+  for (std::size_t i = k; i-- > 0;) {
+    double s = a[i][k];
+    for (std::size_t j = i + 1; j < k; ++j) s -= a[i][j] * x[j];
+    x[i] = s / a[i][i];
+  }
+  return x[k - 1];
+}
+} // namespace
+
+TEST_CASE("Acf matches the naive biased estimator") {
+  for (std::size_t n : {2, 7, 50, 64, 100}) {
+    const auto x = randvec(n, -1.0, 3.0, unsigned(n));
+    Acf acf(n, n - 1);
+    std::vector<double> r(n);
+    REQUIRE(acf(x.data(), r.data()));
+    const auto want = naive_acf(x);
+    for (std::size_t k = 0; k < n; ++k) CHECK(close(r[k], want[k], 1e-12));
+  }
+}
+
+TEST_CASE("Acf edge cases") {
+  Acf acf(8, 4);
+  const std::vector<double> c(8, 3.0);
+  std::vector<double> r(5, -7.0);
+  CHECK_FALSE(acf(c.data(), r.data()));
+  CHECK(r[0] == -7.0); // untouched
+  CHECK_THROWS_AS(Acf(1, 0), std::invalid_argument);
+  CHECK_THROWS_AS(Acf(0, 0), std::invalid_argument);
+  CHECK_THROWS_AS(Acf(8, 8), std::invalid_argument);
+  CHECK_NOTHROW(Acf(8, 7));
+}
+
+TEST_CASE("pacf of theoretical ACFs") {
+  SUBCASE("AR(1)") {
+    std::vector<double> r(11);
+    for (std::size_t k = 0; k < r.size(); ++k) r[k] = std::pow(0.6, double(k));
+    const auto p = run_pacf(r);
+    CHECK(close(p[0], 1.0, 1e-12));
+    CHECK(close(p[1], 0.6, 1e-12));
+    for (std::size_t k = 2; k < p.size(); ++k) CHECK(close(p[k], 0.0, 1e-12));
+  }
+  SUBCASE("AR(2)") {
+    const double p1 = 0.5, p2 = -0.3;
+    std::vector<double> r(11);
+    r[0] = 1;
+    r[1] = p1 / (1 - p2);
+    for (std::size_t k = 2; k < r.size(); ++k) r[k] = p1 * r[k - 1] + p2 * r[k - 2];
+    const auto p = run_pacf(r);
+    CHECK(close(p[1], r[1], 1e-12));
+    CHECK(close(p[2], -0.3, 1e-12));
+    for (std::size_t k = 3; k < p.size(); ++k) CHECK(close(p[k], 0.0, 1e-12));
+  }
+  SUBCASE("vs Yule-Walker solve on a data ACF") {
+    const auto x = randvec(200, -1.0, 1.0, 7);
+    Acf acf(200, 5);
+    std::vector<double> r(6);
+    REQUIRE(acf(x.data(), r.data()));
+    const auto p = run_pacf(r);
+    CHECK(p[0] == 1.0);
+    for (std::size_t k = 1; k <= 5; ++k) CHECK(close(p[k], yw_last(r, k), 1e-10));
+  }
+}
+
+TEST_CASE("Autocorr frames") {
+  const std::size_t n = 32, ml = 6, hop = 5;
+  const auto x = randvec(100, -1.0, 1.0, 3);
+  Autocorr ac(n, ml, hop);
+  Acf acf(n, ml);
+  std::size_t frames = 0;
+  for (std::size_t i = 0; i < x.size(); ++i) {
+    const bool ready = ac.push(x[i]);
+    const bool expect = i + 1 >= n && (i + 1 - n) % hop == 0;
+    REQUIRE(ready == expect);
+    if (!ready) continue;
+    ++frames;
+    std::vector<double> r(ml + 1), ph(ml + 1), work(2 * (ml + 1));
+    REQUIRE(acf(x.data() + i + 1 - n, r.data()));
+    pacf(r.data(), ml, ph.data(), work.data());
+    REQUIRE(ac.acf().size() == ml + 1);
+    REQUIRE(ac.pacf().size() == ml + 1);
+    for (std::size_t k = 0; k <= ml; ++k) {
+      CHECK(close(ac.acf()[k], r[k], 1e-12));
+      CHECK(close(ac.pacf()[k], ph[k], 1e-12));
+    }
+  }
+  CHECK(ac.frames() == frames);
+  CHECK(frames == (x.size() - n) / hop + 1);
+}
+
+TEST_CASE("Autocorr constant window gives NaN") {
+  Autocorr ac(8, 3, 8);
+  bool ready = false;
+  for (int i = 0; i < 8; ++i) ready = ac.push(2.0);
+  REQUIRE(ready);
+  for (double v : ac.acf()) CHECK(std::isnan(v));
+  for (double v : ac.pacf()) CHECK(std::isnan(v));
+}

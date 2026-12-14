@@ -23,6 +23,7 @@ local cases = {
   {"schmitt",          function() return sig.schmitt{lo = -0.3, hi = 0.3} end, 200000},
   {"stft 1024/256",    function() return sig.stft{n = 1024, hop = 256} end, 100000, true},
   {"welch n=1024",     function() return sig.welch{n = 1024} end, 100000, true},
+  {"autocorr n=1024",  function() return sig.autocorr{n = 1024, maxlag = 64, hop = 256} end, 100000, true},
 }
 
 local function run(ctor, inputs, N, frames)
@@ -55,4 +56,16 @@ for _, n in ipairs{1024, 1000} do
   local t0 = clock()
   for _ = 1, reps do sig.fft(re) end
   print(string.format("sig.fft n=%d: %.1f us/call", n, (clock() - t0) * 1e6 / reps))
+end
+
+for _, n in ipairs{1024, 1000} do
+  local v = {}
+  for i = 1, n do v[i] = math.sin(i * 0.1) + 0.01 * (i % 7) end
+  local reps = 500
+  for _, f in ipairs{"acf", "pacf"} do
+    sig[f](v, 64)
+    local t0 = clock()
+    for _ = 1, reps do sig[f](v, 64) end
+    print(string.format("sig.%s n=%d maxlag=64: %.1f us/call", f, n, (clock() - t0) * 1e6 / reps))
+  end
 end

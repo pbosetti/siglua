@@ -29,7 +29,7 @@ Plot.plot({
 |-------|-----------------------|
 | [Running statistics](statistics.qmd) | `stats`, `ewma`, `mstats`/`movavg`, `drift`, `cusum`, `cov` |
 | [Filters](filters.qmd) | `lowpass`, `highpass`, `butter`, `notch`, `sos`, `fir`, `fir_design`, `savgol`, `median`, `hampel`, `deriv`, `integ` |
-| [Spectral analysis](spectral.qmd) | `fft`, `ifft`, `amp`, `window`, `stft`, `welch`, `goertzel`, `peakfreq` |
+| [Spectral analysis and correlation](spectral.qmd) | `fft`, `ifft`, `amp`, `window`, `stft`, `welch`, `goertzel`, `peakfreq`, `acf`, `pacf`, `autocorr` |
 | [Events, time and vectors](events.qmd) | `peaks`, `schmitt`, `zerocross`, `time`, `rate`, `resample`, `norm`, `dot`, `cross` |
 
 Start with [Concepts](concepts.qmd), which gives the rules all objects share: channels, time, errors and realtime behaviour. Then see [MADS dashboard](dashboard.qmd) for ready-made dashboard scripts.

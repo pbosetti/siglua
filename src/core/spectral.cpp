@@ -197,4 +197,92 @@ std::pair<double, double> peakfreq(const double *f, const double *a,
   return {f[k] + d * (f[k + 1] - f[k]), c - 0.25 * (l - r) * d};
 }
 
+// Acf, pacf, Autocorr ---------------------------------------------------------
+static std::size_t acf_pad(std::size_t n) { // radix-2 size >= 2n - 1: no wrap-around
+  std::size_t m = 1;
+  while (m < 2 * n - 1)
+    m <<= 1;
+  return m;
+}
+
+Acf::Acf(std::size_t n, std::size_t maxlag)
+    : _n(n), _maxlag(maxlag), _fft(acf_pad(n < 2 ? 2 : n)) {
+  if (n < 2)
+    throw std::invalid_argument("acf: need at least 2 samples");
+  if (maxlag >= n)
+    throw std::invalid_argument("acf: maxlag must be < n");
+  _w.resize(_fft.size());
+}
+
+bool Acf::operator()(const double *x, double *r) {
+  double m = 0;
+  for (std::size_t i = 0; i < _n; ++i)
+    m += x[i];
+  m /= double(_n);
+  for (std::size_t i = 0; i < _n; ++i)
+    _w[i] = x[i] - m;
+  std::fill(_w.begin() + std::ptrdiff_t(_n), _w.end(), cplx{});
+  _fft(_w.data()); // Wiener-Khinchin: autocovariance = ifft(|X|^2)
+  for (cplx &v : _w)
+    v = std::norm(v);
+  _fft(_w.data(), true);
+  const double c0 = _w[0].real();
+  if (!(c0 > 0))
+    return false;
+  for (std::size_t k = 0; k <= _maxlag; ++k)
+    r[k] = _w[k].real() / c0;
+  return true;
+}
+
+void pacf(const double *r, std::size_t maxlag, double *phi, double *work) {
+  double *a = work, *b = work + maxlag + 1; // AR coefficients of order k-1, k
+  double v = 1;                             // normalised prediction error
+  phi[0] = 1;
+  for (std::size_t k = 1; k <= maxlag; ++k) {
+    if (!(v > 1e-14)) { // perfectly predictable: higher lags undefined
+      for (; k <= maxlag; ++k)
+        phi[k] = NAN;
+      return;
+    }
+    double num = r[k];
+    for (std::size_t j = 1; j < k; ++j)
+      num -= a[j] * r[k - j];
+    const double kk = num / v;
+    for (std::size_t j = 1; j < k; ++j)
+      b[j] = a[j] - kk * a[k - j];
+    b[k] = kk;
+    v *= 1 - kk * kk;
+    phi[k] = kk;
+    std::swap(a, b);
+  }
+}
+
+Autocorr::Autocorr(std::size_t n, std::size_t maxlag, std::size_t hop)
+    : _n(n), _hop(hop), _acf(n, maxlag) {
+  if (hop < 1)
+    throw std::invalid_argument("autocorr: hop must be >= 1");
+  _buf.assign(n, 0.0);
+  _frame.assign(n, 0.0);
+  _r.assign(maxlag + 1, NAN);
+  _p.assign(maxlag + 1, NAN);
+  _work.assign(2 * (maxlag + 1), 0.0);
+}
+
+bool Autocorr::push(double x) {
+  _buf[_head] = x;
+  _head = (_head + 1) % _n;
+  if (++_count < _n || (_count - _n) % _hop)
+    return false;
+  for (std::size_t i = 0; i < _n; ++i) // oldest first
+    _frame[i] = _buf[(_head + i) % _n];
+  ++_frames;
+  if (_acf(_frame.data(), _r.data())) {
+    siglua::pacf(_r.data(), _r.size() - 1, _p.data(), _work.data());
+  } else {
+    std::fill(_r.begin(), _r.end(), NAN);
+    std::fill(_p.begin(), _p.end(), NAN);
+  }
+  return true;
+}
+
 } // namespace siglua

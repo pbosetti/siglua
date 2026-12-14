@@ -94,6 +94,9 @@ In a stock Lua 5.4: `local sig = require "siglua"` (put `siglua.so` on `package.
 | `sig.welch{n=, overlap=n//2, window="hann", fs=1, alpha=nil, db=false}` | push returns nil or `{f, psd}` (one-sided PSD, units^2/Hz, averaged over segments; cumulative, or exponential with alpha). `get()`. `db`: 10*log10 |
 | `sig.goertzel{f=, n=, fs=}` | push returns the amplitude of the last completed block of n samples (NaN before the first); getters amp, phase (cosine phase at block start) |
 | `sig.peakfreq(f, amp)` | freq, amplitude of the dominant bin (DC excluded), parabolic interpolation |
+| `sig.acf(v [, maxlag=n//2 [, fs=1]])` | `{lag={...}, r={...}}`: biased autocorrelation (mean removed, r_0 = 1) for lags 0..maxlag (clamped to n-1); lag in seconds k/fs; FFT, O(n log n); nil if n < 2 or constant. Same as dash.acf but with fs instead of t |
+| `sig.pacf(v [, maxlag=n//2 [, fs=1]])` | `{lag, r}`: partial autocorrelation (Durbin-Levinson on the biased acf, as R); NaN after a perfectly predictable step; nil like acf |
+| `sig.autocorr{n=, maxlag=n//2, hop=n, fs=1}` | push returns nil or, every hop samples over the last n, `{lag, acf, pacf, ci}` (arrays for number input, else array of arrays per channel; ci = 1.96/sqrt(n), the 95% white-noise band; constant window gives NaN). `get()` |
 
 ## Events and time
 

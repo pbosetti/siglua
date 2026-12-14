@@ -1,6 +1,6 @@
 ---
-title: "Spectral analysis"
-description: "FFT, windows, amplitude spectra, streaming spectrograms and PSD, Goertzel tone detection"
+title: "Spectral analysis and correlation"
+description: "FFT, windows, amplitude spectra, streaming spectrograms and PSD, Goertzel tone detection, autocorrelation and partial autocorrelation"
 ---
 
 This group turns time-domain samples into frequency-domain information. There are two styles. The one-shot functions (`sig.fft`, `sig.ifft`, `sig.amp`, `sig.window`, `sig.peakfreq`) take whole arrays and return arrays. The streaming objects (`sig.stft`, `sig.welch`, `sig.goertzel`) take one sample at a time with `push`, like every other siglua object, and report when a block or frame completes.
@@ -21,6 +21,9 @@ Which one to use:
 | [`sig.welch`](#sig-welch) | Streaming power spectral density, averaged |
 | [`sig.goertzel`](#sig-goertzel) | Amplitude and phase of one frequency per block |
 | [`sig.peakfreq`](#sig-peakfreq) | Dominant frequency with sub-bin interpolation |
+| [`sig.acf`](#sig-acf) | Autocorrelation of an array (FFT-based, biased estimator) |
+| [`sig.pacf`](#sig-pacf) | Partial autocorrelation (Durbin-Levinson) |
+| [`sig.autocorr`](#sig-autocorr) | Streaming ACF, PACF and 95% confidence band |
 
 Common conventions: frequency axes are in Hz and arrays are 1-based, so **bin $k$ lives at Lua index $k+1$** and has frequency $f_k = k\,f_s/n$. The one-sided spectrum has $\lfloor n/2\rfloor + 1$ bins, from DC (index 1) to Nyquist (only exactly $f_s/2$ for even $n$). The streaming objects follow the usual siglua [channel](concepts.qmd#channels) rules and report problems as Lua [errors](concepts.qmd#errors); the [time](concepts.qmd#time) argument of `push` is not used by the spectral objects, only the sample count matters.
 
@@ -237,6 +240,135 @@ Notes:
 - The raw maximum bin is 123 Hz; interpolation lands within 0.05 Hz of the true 123.4 Hz. The interpolated amplitude is still slightly low (1.90 instead of 2) because the parabola fits a linear amplitude with a Hann main lobe. Use a flat-top window with `sig.amp` for an accurate amplitude and `peakfreq` only for the frequency.
 - A strong DC offset that is wider than a bin after windowing can dominate the first bins. Remove the mean from the data before computing the spectrum.
 - Ties go to the lowest frequency.
+
+## Correlation
+
+Autocorrelation measures how much a signal resembles a delayed copy of itself. It reveals periodicity (a peak at the period), memory (how fast correlation decays) and the structure of linear stochastic models. `sig.acf` and `sig.pacf` work on one array; `sig.autocorr` does the same on a stream, one result per frame.
+
+**Estimator.** With $m$ the sample mean, the autocovariance and autocorrelation at lag $k$ are
+
+$$c_k = \frac1n\sum_{t=0}^{n-k-1}(x_t-m)(x_{t+k}-m), \qquad r_k = \frac{c_k}{c_0}$$
+
+The divisor is $n$ for every lag (the *biased* estimator), not $n-k$. This is the standard choice: the resulting sequence is positive semi-definite (a valid autocorrelation, which the unbiased version is not), and it has lower variance at large lags, where only $n-k$ products are available and dividing by $n-k$ would amplify noise. The price is a bias towards zero at large lags. It is computed with zero-padded FFTs (Wiener-Khinchin: the autocovariance is the inverse transform of $|X_k|^2$), so the cost is $O(n\log n)$ rather than $O(n\cdot\text{maxlag})$. Always $r_0 = 1$.
+
+All three functions share the lag conventions: lags run from 0 to `maxlag`, and `lag[k+1]` is in seconds, $k/f_s$ (`fs` defaults to 1, i.e. samples). `maxlag` defaults to `n // 2` and is clamped to `n - 1`, exactly as the dashboard's `dash.acf(t, v, maxlag)`, which takes the time array `t` where these take `fs` (see [dashboard](dashboard.qmd)). Results are nil if the data has fewer than 2 samples or is constant.
+
+| Function / constructor | Purpose |
+|---|---|
+| [`sig.acf`](#sig-acf) | Autocorrelation of an array |
+| [`sig.pacf`](#sig-pacf) | Partial autocorrelation of an array |
+| [`sig.autocorr`](#sig-autocorr) | Streaming ACF, PACF and confidence band |
+
+## `sig.acf(v [, maxlag [, fs]])` {#sig-acf}
+
+Returns `{lag = {...}, r = {...}}` with `maxlag + 1` entries (index 1 is lag 0). `maxlag` must not be negative and `fs` must be positive, otherwise an error is raised; `v` must be an array of numbers.
+
+**Periodicity.** A periodic signal correlates with itself at every multiple of its period, so the ACF has peaks at $T, 2T, \dots$ whatever the noise level (noise only contributes at lag 0). The period is the lag of the first peak after $r$ has fallen from 1 (the first local maximum after lag 0 that follows a negative excursion, so the initial slope is not mistaken for a peak):
+
+{{< include _gen/spectral/acf_period.md >}}
+
+```{ojs}
+//| echo: false
+acf_period = FileAttachment("_data/spectral/acf_period.csv").csv({typed: true})
+Plot.plot({
+  height: 260, grid: true,
+  x: {label: "lag (s)"}, y: {label: "autocorrelation"},
+  marks: [
+    Plot.ruleY([0]),
+    Plot.line(acf_period, {x: "lag", y: "acf"})
+  ]
+})
+```
+
+The peak is at 0.4 s, the 2.5 Hz period, with $r = 0.65$ (the sine carries about 70% of the total variance here, and the biased estimator shrinks the value a little at a lag of 20 samples). Resolution is one sample, $1/f_s$; for a finer period, fit a parabola through the peak and its neighbours as in [`sig.peakfreq`](#sig-peakfreq).
+
+## `sig.pacf(v [, maxlag [, fs]])` {#sig-pacf}
+
+The partial autocorrelation at lag $k$ is the correlation between $x_t$ and $x_{t+k}$ after removing the linear effect of the intermediate lags $1,\dots,k-1$. Equivalently it is the last coefficient $\phi_{kk}$ of the best linear predictor of order $k$. It is computed from the biased ACF by the Durbin-Levinson recursion (as R's `pacf`):
+
+$$\phi_{kk} = \frac{r_k - \sum_{j=1}^{k-1}\phi_{k-1,j}\,r_{k-j}}{1 - \sum_{j=1}^{k-1}\phi_{k-1,j}\,r_j}, \qquad \phi_{k,j} = \phi_{k-1,j} - \phi_{kk}\,\phi_{k-1,k-j}$$
+
+Same arguments and return shape as `sig.acf`; `r[1] = 1` at lag 0 and `r[2] = r_1` (the PACF at lag 1 equals the ACF). If the recursion reaches a perfectly predictable signal (prediction error zero) the remaining lags are `NaN`.
+
+**Identifying a model.** The pair of plots tells you the order of a linear process:
+
+| Process | ACF | PACF |
+|---|---|---|
+| AR($p$), autoregressive | decays gradually (exponentially or as a damped oscillation) | **cuts off after lag $p$** |
+| MA($q$), moving average | **cuts off after lag $q$** | decays gradually |
+| ARMA | decays | decays |
+| white noise | all $r_k \approx 0$ for $k \ge 1$ | all $\approx 0$ |
+
+"Cuts off" means that the values beyond that lag stay inside the confidence band. The band is $\pm 1.96/\sqrt n$: for white noise the estimates $r_k$ are approximately $N(0, 1/n)$, so about 95% of them fall inside. It is a test against white noise, not a confidence interval for the true value, and with many lags one or two in twenty will exceed it by chance. Use it to judge whether a spike is real, and look for a pattern rather than a single exceedance.
+
+The example generates an AR(2) process with $\phi_1 = 0.5$, $\phi_2 = -0.3$. The PACF is expected at $\phi_1/(1-\phi_2) = 0.385$ for lag 1 and $\phi_2 = -0.3$ for lag 2:
+
+{{< include _gen/spectral/acf_pacf_ar.md >}}
+
+```{ojs}
+//| echo: false
+acf_pacf_ar = FileAttachment("_data/spectral/acf_pacf_ar.csv").csv({typed: true})
+ci_ar = acf_pacf_ar[0].ci
+Plot.plot({
+  height: 220, grid: true,
+  x: {label: "lag"}, y: {label: "ACF"},
+  marks: [
+    Plot.ruleY([0]),
+    Plot.ruleY([ci_ar, -ci_ar], {strokeDasharray: "4,3"}),
+    Plot.ruleX(acf_pacf_ar, {x: "lag", y: "acf"}),
+    Plot.dot(acf_pacf_ar, {x: "lag", y: "acf"})
+  ]
+})
+```
+
+```{ojs}
+//| echo: false
+Plot.plot({
+  height: 220, grid: true,
+  x: {label: "lag"}, y: {label: "PACF"},
+  marks: [
+    Plot.ruleY([0]),
+    Plot.ruleY([ci_ar, -ci_ar], {strokeDasharray: "4,3"}),
+    Plot.ruleX(acf_pacf_ar, {x: "lag", y: "pacf"}),
+    Plot.dot(acf_pacf_ar, {x: "lag", y: "pacf"})
+  ]
+})
+```
+
+The PACF has two clear spikes (0.38 and $-0.30$) and nothing after, apart from the occasional value just beyond the band (2 of 18 here, as expected by chance with $\pm 1.96/\sqrt n$ at 5%); the ACF does not cut off (0.38, $-0.11$, $-0.15$, then small values). Together they identify AR(2). The sample values are within a few hundredths of the theory.
+
+## `sig.autocorr{n, maxlag, hop, fs}` {#sig-autocorr}
+
+Streaming autocorrelation over the last `n` samples: every `hop` samples (after the first `n`) the newest window is analysed and both the ACF and the PACF are reported, together with the confidence band. Use it to watch the dynamics of a signal change over time.
+
+**Options**
+
+| Option | Default | Meaning |
+|---|---|---|
+| `n` | required | Window length in samples (>= 2) |
+| `maxlag` | `n // 2` | Highest lag, an integer in `0..n-1` |
+| `hop` | `n` | Samples between results; `hop < n` overlaps windows |
+| `fs` | 1 | Sample rate in Hz, sets the `lag` axis in seconds |
+
+**`push(x)`** returns `nil` until a window completes, then a record `{lag, acf, pacf, ci}`. For a scalar `x`, `acf` and `pacf` are arrays of `maxlag + 1` values; for an array `x` (several [channels](concepts.qmd#channels)) they are arrays of such arrays, one per channel. `ci` is $1.96/\sqrt n$, the 95% white-noise band.
+
+| Method | Returns |
+|---|---|
+| `push(x)` | `nil`, or `{lag, acf, pacf, ci}` when a window completes |
+| `get()` | The last result (same shape), or `nil` if none yet |
+| `reset()` | Discards the buffered samples and the result |
+
+A constant window gives `NaN` arrays (the batch functions return nil instead). In the example the signal switches from white noise to AR(1) with $\phi = 0.8$ at sample 1000; lag-1 ACF jumps from about 0 to about $\phi$:
+
+{{< include _gen/spectral/autocorr_stream.md >}}
+
+The first four frames stay inside the band $\pm 0.124$; from frame 5 on, `acf[1]` is 0.74 to 0.84, close to $\phi = 0.8$ and far beyond it.
+
+Notes:
+
+- Cost per completed window is $O(n\log n)$ for the ACF plus $O(\text{maxlag}^2)$ for the PACF; between windows `push` only writes to a ring buffer. Keep `maxlag` well below `n`: high-lag estimates are noisy, and the band $1.96/\sqrt n$ is meant for lags much smaller than `n`.
+- The window is not an exponential average: a change is fully visible only after `n` samples, and a window that straddles the change mixes both regimes. Choose `n` shorter than the stationary segments you care about, longer than the memory you want to measure.
+- A change of input shape (scalar to array or a different length) restarts the object, as for the other streaming objects. See [errors](concepts.qmd#errors).
 
 ## Performance {#performance}
 

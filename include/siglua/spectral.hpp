@@ -77,4 +77,43 @@ private:
 /// Returns {frequency, amplitude}.
 std::pair<double, double> peakfreq(const double *f, const double *a, std::size_t n);
 
+/// Sample autocorrelation of n samples for lags 0..maxlag (maxlag < n): the
+/// biased estimator r_k = c_k / c_0, c_k = (1/n) sum_t (x_t - m)(x_{t+k} - m),
+/// by FFT zero-padded to avoid wrap-around (O(n log n)). Keeps its plan and
+/// buffers between calls.
+class Acf {
+public:
+  Acf(std::size_t n, std::size_t maxlag);
+  /// Writes r[0..maxlag]; false (r untouched) for a constant signal.
+  bool operator()(const double *x, double *r);
+  std::size_t size() const { return _n; }
+  std::size_t maxlag() const { return _maxlag; }
+
+private:
+  std::size_t _n, _maxlag;
+  Fft _fft;
+  std::vector<cplx> _w;
+};
+
+/// Partial autocorrelation phi_kk, k = 0..maxlag (phi_00 = 1), from the
+/// autocorrelation r[0..maxlag] by the Durbin-Levinson recursion. `work`
+/// holds 2 * (maxlag + 1) doubles. Lags after a singular step are NaN.
+void pacf(const double *r, std::size_t maxlag, double *phi, double *work);
+
+/// Streaming autocorrelation of one channel: ACF and PACF for lags 0..maxlag
+/// of the last n samples, every hop samples (both NaN for a constant window).
+class Autocorr {
+public:
+  Autocorr(std::size_t n, std::size_t maxlag, std::size_t hop);
+  bool push(double x); ///< true when this sample completed a frame
+  const std::vector<double> &acf() const { return _r; }
+  const std::vector<double> &pacf() const { return _p; }
+  std::size_t frames() const { return _frames; }
+
+private:
+  std::size_t _n, _hop, _head = 0, _count = 0, _frames = 0;
+  Acf _acf;
+  std::vector<double> _buf, _frame, _r, _p, _work;
+};
+
 } // namespace siglua

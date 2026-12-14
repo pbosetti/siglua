@@ -26,7 +26,7 @@ website:
           - href: filters.qmd
             text: Filters
           - href: spectral.qmd
-            text: Spectral analysis
+            text: Spectral analysis and correlation
           - href: events.qmd
             text: Events, time and vectors
       - href: dashboard.qmd

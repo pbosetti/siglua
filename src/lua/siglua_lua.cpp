@@ -19,6 +19,7 @@ extern "C" {
 #include "siglua/stats.hpp"
 #include "siglua/time.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <exception>
@@ -316,6 +317,10 @@ struct SpecObj : Obj<Spectrum> {
   using Obj::Obj;
   bool psd = false, db = false;
 };
+struct AcObj : Obj<Autocorr> {
+  using Obj::Obj;
+  double fs = 1, ci = NAN;
+};
 struct CovObj {
   Cov c;
   std::vector<double> in, out;
@@ -345,6 +350,7 @@ SIGLUA_NAME(Obj<Deriv>, "sig.deriv")
 SIGLUA_NAME(Obj<Integ>, "sig.integ")
 SIGLUA_NAME(SpecObj, "sig.spectrum")
 SIGLUA_NAME(Obj<Goertzel>, "sig.goertzel")
+SIGLUA_NAME(AcObj, "sig.autocorr")
 SIGLUA_NAME(Obj<Peaks>, "sig.peaks")
 SIGLUA_NAME(Obj<Schmitt>, "sig.schmitt")
 SIGLUA_NAME(CovObj, "sig.cov")
@@ -742,6 +748,103 @@ int m_spec_push(lua_State *L) {
 
 int m_spec_get(lua_State *L) { return spec_result(L, self<SpecObj>(L)); }
 
+// {lag = {k / fs}, <key> = values}: values per channel (an array for a number).
+void push_lags(lua_State *L, std::size_t nl, double fs) {
+  lua_createtable(L, int(nl), 0);
+  for (std::size_t k = 0; k < nl; ++k) {
+    lua_pushnumber(L, double(k) / fs);
+    lua_rawseti(L, -2, lua_Integer(k + 1));
+  }
+  lua_setfield(L, -2, "lag");
+}
+
+// sig.acf(v [, maxlag [, fs]]) / sig.pacf(...) -> {lag, r}; nil if v has fewer
+// than 2 samples or is constant. maxlag: default n // 2, at most n - 1 (as
+// the MADS dashboard's dash.acf).
+template <bool Partial> int l_acf(lua_State *L) {
+  const std::size_t n = check_numbers(L, 1);
+  const lua_Integer ml = luaL_optinteger(L, 2, lua_Integer(n / 2));
+  const double fs = luaL_optnumber(L, 3, 1);
+  luaL_argcheck(L, ml >= 0, 2, "must not be negative");
+  luaL_argcheck(L, fs > 0, 3, "must be positive");
+  if (n < 2)
+    return lua_pushnil(L), 1;
+  const std::size_t maxlag = std::min(std::size_t(ml), n - 1);
+  return guard(L, [&] {
+    std::vector<double> x(n), r(maxlag + 1);
+    for (std::size_t i = 0; i < n; ++i)
+      x[i] = num_at(L, 1, i);
+    if (!Acf(n, maxlag)(x.data(), r.data())) {
+      lua_pushnil(L);
+      return 1;
+    }
+    if (Partial) {
+      std::vector<double> p(maxlag + 1), work(2 * (maxlag + 1));
+      pacf(r.data(), maxlag, p.data(), work.data());
+      r.swap(p);
+    }
+    lua_createtable(L, 0, 2);
+    push_lags(L, maxlag + 1, fs);
+    push_array(L, r.data(), r.size());
+    lua_setfield(L, -2, "r");
+    return 1;
+  });
+}
+
+int l_autocorr(lua_State *L) {
+  const std::size_t n = opt_count(L, "n", NAN);
+  const double ml = opt_num(L, "maxlag", double(n / 2));
+  if (!(ml >= 0 && ml < double(n) && ml == std::floor(ml)))
+    opt_error(L, "maxlag", "must be an integer in 0..n-1");
+  const std::size_t hop = opt_count(L, "hop", double(n));
+  const double fs = 1 / opt_period(L);
+  return guard(L, [&] {
+    AcObj *o = new_ud<AcObj>(L, Autocorr(n, std::size_t(ml), hop));
+    o->fs = fs;
+    o->ci = 1.96 / std::sqrt(double(n));
+    return 1;
+  });
+}
+
+// {lag, acf, pacf, ci}: acf and pacf per channel (arrays for a number input).
+int ac_result(lua_State *L, AcObj *o) {
+  if (o->ch.empty() || o->ch[0].frames() == 0)
+    return lua_pushnil(L), 1;
+  const std::size_t nl = o->ch[0].acf().size();
+  lua_createtable(L, 0, 4);
+  push_lags(L, nl, o->fs);
+  for (int which = 0; which < 2; ++which) {
+    const auto values = [&](const Autocorr &c) -> const std::vector<double> & {
+      return which ? c.pacf() : c.acf();
+    };
+    if (o->shape.kind == Shape::scalar) {
+      push_array(L, values(o->ch[0]).data(), nl);
+    } else {
+      lua_createtable(L, int(o->ch.size()), 0);
+      for (std::size_t i = 0; i < o->ch.size(); ++i) {
+        push_array(L, values(o->ch[i]).data(), nl);
+        lua_rawseti(L, -2, lua_Integer(i + 1));
+      }
+    }
+    lua_setfield(L, -2, which ? "pacf" : "acf");
+  }
+  lua_pushnumber(L, o->ci);
+  lua_setfield(L, -2, "ci");
+  return 1;
+}
+
+int m_ac_push(lua_State *L) {
+  AcObj *o = self<AcObj>(L);
+  const Shape s = read_input(L, 2, o->in);
+  o->adapt(s);
+  bool ready = false;
+  for (std::size_t i = 0; i < o->ch.size(); ++i) // channels in lockstep
+    ready = o->ch[i].push(o->in[i]);
+  return ready ? ac_result(L, o) : (lua_pushnil(L), 1);
+}
+
+int m_ac_get(lua_State *L) { return ac_result(L, self<AcObj>(L)); }
+
 int l_goertzel(lua_State *L) {
   const double f = req_num(L, "f"), fs = req_num(L, "fs");
   const std::size_t n = opt_count(L, "n", NAN);
@@ -1013,6 +1116,9 @@ extern "C" int luaopen_siglua(lua_State *L) {
   const luaL_Reg goertzel[] = {GET(G, "amp", amp), GET(G, "phase", phase),
                                {nullptr, nullptr}};
   def_obj<G>(L, goertzel);
+  const luaL_Reg autocorr[] = {
+      {"push", m_ac_push}, {"get", m_ac_get}, {nullptr, nullptr}};
+  def_obj<AcObj>(L, autocorr);
 
   using P = Obj<Peaks>;
   const luaL_Reg peaks[] = {GET(P, "peak", peak), GET(P, "peak_t", peak_t),
@@ -1064,6 +1170,9 @@ extern "C" int luaopen_siglua(lua_State *L) {
       {"welch", l_spectrum<true>},
       {"goertzel", l_goertzel},
       {"peakfreq", l_peakfreq},
+      {"acf", l_acf<false>},
+      {"pacf", l_acf<true>},
+      {"autocorr", l_autocorr},
       {"peaks", l_peaks},
       {"schmitt", l_schmitt},
       {"zerocross", l_zerocross},
