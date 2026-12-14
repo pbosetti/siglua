@@ -218,6 +218,20 @@ from the device times, which is what you want when feeding `fs` to a filter.
 For irregular data, pass the device time as `t` to the time-aware objects (`lowpass`, `deriv`, ...)
 rather than relying on the dashboard's `t`: they are exact for irregular spacing.
 
+### Power-quality monitor on a chunked field {#grid-monitor}
+
+A three-phase acquisition is often published as one message per block, for example
+`{"v": [[va...], [vb...], [vc...]]}` with 500 samples per phase at 5 kHz every 100 ms. A script is bound to
+a single field, so all phases must be in that field: run the script on `v`, which arrives as a matrix with
+one row per phase. Create the `sig.grid` once, push the whole chunk with the message time (the time of its
+first sample), and read the per-cycle results. `events()` returns each sag, swell or interruption once.
+See [three-phase systems](threephase.qmd#sig-grid).
+
+{{< include _gen/dashboard/grid_monitor.md >}}
+
+The 20% sag on all phases for 0.2 s is reported when it ends, with its duration and residual voltage
+(0.80 of `vnom`). `process` returns `nil` until the first cycle is complete.
+
 ## Performance and budget
 
 All `sig` calls run in C++. A script call is limited to about one million **Lua instructions**, and every

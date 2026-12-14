@@ -1,0 +1,284 @@
+---
+title: "Three-phase systems"
+description: "Clarke and Park transforms, instantaneous power, a DSOGI-PLL and a three-phase power-quality analyser"
+---
+
+This group handles three-phase signals: reference-frame transforms, instantaneous power, a phase-locked loop, and an analyser that turns raw voltage (and current) samples into the quantities of a power-quality meter: RMS, phasors, symmetrical components, harmonics, power and voltage events.
+
+The phase order is always a, b, c, so arrays index 1, 2, 3. Line-to-line quantities are ordered ab, bc, ca.
+
+| Function / constructor | Purpose |
+|---|---|
+| [`sig.clarke`](#sig-clarke), [`sig.iclarke`](#sig-clarke) | abc to alpha-beta-zero and back |
+| [`sig.park`](#sig-park), [`sig.ipark`](#sig-park) | abc to d-q-zero in a rotating frame and back |
+| [`sig.pq`](#sig-pq) | Instantaneous active and reactive power |
+| [`sig.pll`](#sig-pll) | DSOGI phase-locked loop: frequency, phase, amplitude |
+| [`sig.grid`](#sig-grid) | Power-quality analyser: RMS, harmonics, power, unbalance, sag/swell/interruption |
+
+The transforms are one-shot functions on a sample. `pll` and `grid` are streaming objects that take a sample or a chunk; see [Chunked input](#chunked-input). Object conventions follow [concepts](concepts.qmd): [channels](concepts.qmd#channels), [time](concepts.qmd#time), [errors](concepts.qmd#errors).
+
+## `sig.clarke(abc [, mode])` and `sig.iclarke(ab0 [, mode])` {#sig-clarke}
+
+The Clarke transform maps the three phase quantities to a stationary two-axis frame plus a zero-sequence component. `abc` is an array of 3; the result is an array `{alpha, beta, zero}`. `mode` is `"amplitude"` (default) or `"power"`.
+
+Amplitude-invariant (a balanced set of amplitude $A$ gives a vector of length $A$):
+
+$$\alpha = \tfrac{1}{3}(2a - b - c), \qquad \beta = \tfrac{1}{\sqrt3}(b - c), \qquad z = \tfrac13 (a + b + c)$$
+
+Power-invariant (orthonormal matrix, so $\alpha^2+\beta^2+z^2 = a^2+b^2+c^2$):
+
+$$\alpha = \sqrt{\tfrac23}\,\tfrac12(2a - b - c), \qquad \beta = \tfrac{1}{\sqrt2}(b - c), \qquad z = \tfrac{1}{\sqrt3}(a + b + c)$$
+
+`sig.iclarke(ab0 [, mode])` is the exact inverse and returns `{a, b, c}`. Use the same `mode` in both directions.
+
+{{< include _gen/threephase/clarke_park.md >}}
+
+A balanced set has `zero` at rounding level. The same example continues with the Park transform, described next.
+
+## `sig.park(abc, theta [, mode])` and `sig.ipark(dq0, theta [, mode])` {#sig-park}
+
+The Park transform is Clarke followed by a rotation by $\theta$, so the result is in a frame turning with the angle $\theta$:
+
+$$d = \alpha\cos\theta + \beta\sin\theta, \qquad q = -\alpha\sin\theta + \beta\cos\theta$$
+
+It returns `{d, q, zero}`. For $v_a = A\cos\theta$ with balanced abc rotation, $d = A$ and $q = 0$: with $\theta$ from a [PLL](#sig-pll), $d$ is the amplitude and $q$ the phase error. `sig.ipark(dq0, theta [, mode])` returns `{a, b, c}`. The example above shows $d = A$, $q \approx 0$ at the right angle and a non-zero $q$ with a 0.2 rad error.
+
+## `sig.pq(v, i)` {#sig-pq}
+
+Instantaneous active and reactive power of three-phase voltages `v` and currents `i` (arrays of 3 each), by Akagi's p-q theory. It returns two numbers, `p, q`:
+
+$$p = v_a i_a + v_b i_b + v_c i_c, \qquad q = \frac{(v_b - v_c)\,i_a + (v_c - v_a)\,i_b + (v_a - v_b)\,i_c}{\sqrt3}$$
+
+For balanced sinusoids $p = 3 V I\cos\varphi$ and $q = 3 V I \sin\varphi$ ($V$, $I$ RMS), positive when the current lags. Both are constant, with no 100 Hz ripple.
+
+{{< include _gen/threephase/pq_balanced.md >}}
+
+Both $p$ and $q$ are the same at every angle and match $3 V I\cos\varphi = 5975.6$ W and $3VI\sin\varphi = 3450$ var. With unbalance or harmonics they oscillate: see [`inst()`](#inst) of the analyser.
+
+## `sig.pll{fs, f0, bw, layout}` {#sig-pll}
+
+A DSOGI-PLL (double second-order generalised integrator): two SOGIs, tuned to the tracked frequency, extract the positive-sequence component of the alpha-beta voltage, and a synchronous-reference-frame PLL with a PI loop locks to it. It tolerates unbalance and harmonics.
+
+| Option | Default | Meaning |
+|---|---|---|
+| `fs` | required | Sample rate, Hz; at least $10 f_0$ |
+| `f0` | 50 | Nominal frequency, Hz |
+| `bw` | 20 | Loop natural frequency, Hz; $0 < bw < f_0$ |
+| `layout` | `"phases"` | Chunk layout: see [Chunked input](#chunked-input) |
+
+**`push(x)`** takes one sample `{va, vb, vc}` or a chunk, and returns the frequency in Hz after the last sample. There is no time argument: the sample rate is `fs`.
+
+| Getter | Returns |
+|---|---|
+| `theta()` | Phase of the positive sequence of $v_a$ at the last sample, in $[0, 2\pi)$ (cosine reference: $v_a = A\cos\theta$) |
+| `freq()` | Frequency, Hz |
+| `amp()` | Positive-sequence peak amplitude |
+| `amp_neg()` | Negative-sequence peak amplitude |
+| `reset()` | Back to the initial state |
+
+The getters are `nil` before the first push. The loop settles in about 0.1 to 0.2 s.
+
+{{< include _gen/threephase/pll_step.md >}}
+
+```{ojs}
+//| echo: false
+pll_step = FileAttachment("_data/threephase/pll_step.csv").csv({typed: true})
+Plot.plot({
+  height: 240, grid: true,
+  x: {label: "t (s)"}, y: {label: "frequency (Hz)"},
+  marks: [Plot.line(pll_step, {x: "t", y: "f"}), Plot.ruleY([50, 51], {strokeDasharray: "4,3"})]
+})
+```
+
+The estimate reads 50.98 Hz 0.1 s after the step and 50.97 Hz at the end, within the noise of the 51 Hz truth; the loop bandwidth trades speed for noise. `amp_neg` stays near zero for a balanced set.
+
+## `sig.grid{...}` {#sig-grid}
+
+A power-quality analyser for three-phase voltages, optionally with currents. It works as follows:
+
+1. A DSOGI-PLL locks to the positive sequence of the voltages.
+2. The PLL phase, smoothed over one cycle, drives a **synchronous resampling** (cubic Catmull-Rom) of every channel at 128 points per cycle.
+3. Each cycle is therefore analysed with an exact-period window, so there is no spectral leakage: one **FFT per cycle** gives the fundamental phasors, then RMS, sequences, power and the half-cycle values.
+4. The harmonics and THD are computed over a window of `hwin` cycles (200 ms, **IEC 61000-4-7**).
+5. With `vnom`, the half-cycle RMS $U_{rms(1/2)}$ of **IEC 61000-4-30** drives polyphase **sag, swell and interruption** detection.
+
+Values are per cycle: they refresh when a cycle completes, whatever the push size.
+
+**Options**
+
+| Option | Default | Meaning |
+|---|---|---|
+| `fs` | required | Sample rate, Hz; at least $20 f_0$ |
+| `f0` | 50 | Nominal frequency, Hz |
+| `vnom` | none | Nominal phase-to-neutral RMS voltage, $>0$. Enables events and fixes the loss-of-voltage reference |
+| `currents` | `false` | Samples carry `ia, ib, ic` after `va, vb, vc` (6 channels) |
+| `harmonics` | 40 | Highest harmonic order, integer 1 to 63, with $H f_0 < f_s/2$ |
+| `hwin` | `round(0.2 f0)` | Cycles per harmonic and THD window: 10 at 50 Hz, 12 at 60 Hz |
+| `bw` | 20 | PLL natural frequency, Hz; $0 < bw < f_0$ |
+| `layout` | `"phases"` | Chunk layout: see [Chunked input](#chunked-input) |
+| `sag` | 0.9 | Sag threshold, fraction of `vnom` |
+| `swell` | 1.1 | Swell threshold, fraction of `vnom` |
+| `interruption` | 0.1 | Interruption threshold, fraction of `vnom` |
+| `hyst` | 0.02 | Hysteresis of sag and swell, fraction of `vnom` |
+
+The thresholds must satisfy $0 < \text{interruption} < \text{sag} < 1 < \text{swell}$, and $\text{sag} + \text{hyst} < 1 < \text{swell} - \text{hyst}$. Invalid options raise an error.
+
+**`push(x [, t])`** takes a sample (`{va, vb, vc}`, or six values with currents) or a chunk, and returns `true` if at least one cycle completed during this push, otherwise `false`. `t` is the time of the **first sample** of the chunk, as a number or an ISO string; sample $j$ (from 0) is at $t + j/f_s$. Without `t` a sample clock runs from 0 at $1/f_s$ per sample. The time only labels `t` of the results and of the events: the analysis uses the sample clock.
+
+**`get()`** returns `nil` before the first complete cycle, otherwise a table. Fields marked "per phase" are arrays `{a, b, c}`.
+
+| Field | Unit | Meaning |
+|---|---|---|
+| `t` | s | End time of the last cycle |
+| `f` | Hz | Frequency of the last cycle (1/duration) |
+| `rocof` | Hz/s | Slope of $f$ over the last 5 cycles; NaN after the first cycle |
+| `locked` | boolean | See the notes below |
+| `rotation` | | `"abc"` or `"acb"` |
+| `cycles` | | Complete cycles analysed |
+| `v_rms` | V | Per phase RMS over the cycle |
+| `v_ll` | V | Line-to-line RMS (ab, bc, ca) |
+| `urms_half` | V | Per phase one-cycle RMS refreshed every half cycle, $U_{rms(1/2)}$ |
+| `v_mag` | V | Per phase RMS of the fundamental |
+| `v_ang` | degrees | Per phase angle of the fundamental, relative to the positive sequence of $v_a$ (balanced abc: 0, -120, 120) |
+| `v_seq` | V | `{zero, positive, negative}` RMS magnitudes, for the actual rotation |
+| `v_unb`, `v_unb0` | % | Negative and zero sequence over positive |
+| `v_thd` | % | Per phase THD over the last completed harmonic window; absent until the first window completes |
+| `i_rms`, `i_mag`, `i_ang`, `i_seq`, `i_unb`, `i_unb0`, `i_thd` | A, degrees, % | Same for currents (only with `currents = true`) |
+| `p` | W | Per phase active power, mean of $v i$ over the cycle |
+| `q` | var | Per phase reactive power of the fundamental, $\mathrm{Im}(V_1 \bar I_1)$, positive for inductive load |
+| `s` | VA | Per phase $V_{rms} I_{rms}$ |
+| `pf` | | Per phase $p/s$ |
+| `dpf` | | Per phase displacement factor: cosine of the angle between the fundamentals |
+| `p_tot`, `q_tot`, `s_tot` | W, var, VA | Sums over the phases (`s_tot` is the arithmetic sum) |
+| `pf_tot` | | `p_tot / s_tot` |
+
+The voltage-unbalance and distortion measures are
+
+$$\mathrm{THD} = \frac{\sqrt{\sum_{h=2}^{H} V_h^2}}{V_1}, \qquad u_2 = 100\,\frac{|V^-|}{|V^+|}, \qquad u_0 = 100\,\frac{|V^0|}{|V^+|}$$
+
+with the symmetrical components of the fundamental phasors, $a = e^{j2\pi/3}$:
+
+$$\begin{pmatrix}V^0\\V^+\\V^-\end{pmatrix} = \frac13\begin{pmatrix}1&1&1\\1&a&a^2\\1&a^2&a\end{pmatrix}\begin{pmatrix}V_a\\V_b\\V_c\end{pmatrix}$$
+
+Here is a basic run on voltages and currents at 10 kHz, with 3% fifth-harmonic voltage and a current lagging by 30 degrees.
+
+{{< include _gen/threephase/grid_basic.md >}}
+
+The frequency is 50.001 Hz and `locked` is true. The RMS values are 230 V (230.08 to 230.12 with noise), `v_ang` is 0, -120, 120, the THDs are 3.00% (voltage) and 5.00% (current). Power matches the analytic values: $q_{tot}$ is 3449.5 var against 3450, and `dpf` is 0.866. $p_{tot}$ reads 5985.7 W rather than 5975.6 W because active power is the mean of $v\,i$ and includes the 10.4 W that the in-phase fifth harmonics carry; `q_tot` is that of the fundamentals only.
+
+### `harmonics()` {#harmonics}
+
+Returns `nil` until the first harmonic window has completed, otherwise `{v = {{...}, {...}, {...}}, i = {...}}` (`i` only with currents): one array per phase, with the RMS of order $h$ at index $h$ (index 1 is the fundamental), up to `harmonics`. Values are averaged (RMS) over the `hwin` cycles of the window, which refreshes every `hwin` cycles.
+
+{{< include _gen/threephase/grid_harmonics.md >}}
+
+```{ojs}
+//| echo: false
+grid_harm = FileAttachment("_data/threephase/grid_harmonics.csv").csv({typed: true})
+Plot.plot({
+  height: 260, grid: true,
+  x: {label: "harmonic order"}, y: {label: "RMS (V)"},
+  marks: [
+    Plot.ruleX(grid_harm, {x: "order", y1: 0, y2: "rms"}),
+    Plot.dot(grid_harm.filter(d => d.order > 1), {x: "order", y: "rms"})
+  ]
+})
+```
+
+The plot omits the fundamental (230 V), which would flatten the scale. The orders 3, 5, 7 and 11 read 9.20, 13.80, 6.91 and 3.45 V, against the injected 9.20, 13.80, 6.90 and 3.45 V, and `v_thd` is 7.95%.
+
+### `events()` {#events}
+
+Returns an array (possibly empty) of the events completed since the previous call, and clears it. It needs `vnom`. Each event is a table:
+
+| Field | Meaning |
+|---|---|
+| `type` | `"sag"`, `"swell"` or `"interruption"` |
+| `t` | Start time |
+| `duration` | Seconds |
+| `extreme` | Residual voltage (sag, interruption: minimum $U_{rms(1/2)}/v_{nom}$) or peak (swell), fraction of `vnom` |
+| `phases` | Phases that crossed the threshold: `"a"`, `"bc"`, `"abc"`... |
+
+Detection is polyphase (IEC 61000-4-30), on $U_{rms(1/2)}$ of every phase. A sag starts when any phase falls below `sag`$\cdot v_{nom}$ and ends when all phases are above (`sag` + `hyst`)$\cdot v_{nom}$. It is reported as an **interruption** if at some point all phases were below `interruption`$\cdot v_{nom}$. A swell starts when any phase rises above `swell`$\cdot v_{nom}$ and ends when all are below (`swell` - `hyst`)$\cdot v_{nom}$. The time resolution is half a cycle. An event is reported when it ends, not when it starts.
+
+{{< include _gen/threephase/grid_events.md >}}
+
+```{ojs}
+//| echo: false
+grid_ev = FileAttachment("_data/threephase/grid_events.csv").csv({typed: true})
+Plot.plot({
+  height: 260, grid: true, color: {legend: true},
+  x: {label: "t (s)"}, y: {label: "Urms(1/2) (V)"},
+  marks: [
+    Plot.line(grid_ev.flatMap(d => ["a", "b", "c"].map(k => ({t: d.t, phase: k, v: d[k]}))),
+              {x: "t", y: "v", stroke: "phase"}),
+    Plot.ruleY([0.1 * 230, 0.9 * 230, 1.1 * 230], {strokeDasharray: "4,3"})
+  ]
+})
+```
+
+The dashed lines are the interruption (23 V), sag (207 V) and swell (253 V) thresholds. The sag on phase b (70%, 0.2 s) is reported as a sag of phase `b` that starts at 0.510 s (the half-cycle value crosses the threshold shortly after the true start at 0.5 s), lasts 0.210 s and has a residual of 0.699. The interruption starts at 1.210 s, lasts 0.310 s and has a residual of 0.019. A second call returns an empty array.
+
+### `inst()` {#inst}
+
+Returns `nil` before a push or without currents, otherwise `{p = {...}, q = {...}}`: the instantaneous [`pq`](#sig-pq) for each sample of the **last push**. It is for a ripple view of the power: the per-cycle `p_tot` is its average.
+
+{{< include _gen/threephase/grid_inst.md >}}
+
+```{ojs}
+//| echo: false
+grid_in = FileAttachment("_data/threephase/grid_inst.csv").csv({typed: true})
+Plot.plot({
+  height: 260, grid: true, color: {legend: true},
+  x: {label: "t (s)"}, y: {label: "p (W), q (var)"},
+  marks: [
+    Plot.line(grid_in.flatMap(d => ["p", "q"].map(k => ({t: d.t, series: k, v: d[k]}))),
+              {x: "t", y: "v", stroke: "series"})
+  ]
+})
+```
+
+The extra single-phase load makes $p$ and $q$ oscillate at 100 Hz around 5999.7 W and 1668.7 var, the same mean as `p_tot` of the cycle.
+
+### `reset()` {#reset}
+
+Returns the analyser to the state after construction, with the sample clock and the event list included.
+
+### Unbalance
+
+{{< include _gen/threephase/grid_unbalance.md >}}
+
+With 230, 218 and 242 V and a 4 degree shift of phase c, the positive sequence is 229.87 V, the negative 10.78 V and the zero 6.19 V: `v_unb` is 4.69% and `v_unb0` 2.69%. `v_ang` shows the shifted phasors (-121.4 and 122.6 degrees). The voltage-unbalance limit in many standards is 2%.
+
+### Rotation, loss of voltage and the first cycle
+
+{{< include _gen/threephase/grid_acb.md >}}
+
+Notes:
+
+- **Rotation.** If the negative sequence dominates for one cycle, the analyser swaps b and c internally and restarts its analysis: `rotation` becomes `"acb"`. The outputs keep the **input labels**: here b leads by 120 degrees, so `v_ang` reads 0, 120, -120. `v_seq` is for the actual rotation: the positive sequence is 230 V, the negative is about 0.1 V.
+- **Loss of voltage.** When the positive sequence falls below 10% of $v_{nom}\sqrt2$ (or of its slow average, without `vnom`), the PLL holds the last locked frequency instead of drifting. The analysis continues on the held frequency.
+- **First cycle.** The first partial cycle is not reported: `get()` is `nil` until a complete cycle has been analysed, and the first values come a few cycles after the start, while the PLL settles.
+- **`locked`** is true when there is no hold, at least 3 cycles have been analysed, and the frequency changes between cycles by less than 0.2% of $f_0$. Do not trust phasor angles while it is false.
+- **Harmonic windows and lock.** The harmonic and THD windows accumulate only cycles in which the analyser is `locked`: an unlocked cycle discards the partial window. The first `harmonics()` and `v_thd` therefore appear about 3 to 4 + `hwin` cycles after the start (about 0.3 s at 50 Hz), and no new window completes during a loss of lock (an interruption, a frequency jump). Feed at least that much signal before reading them; the other per-cycle fields are not affected.
+- **Accuracy.** Synchronous resampling uses cubic interpolation, and the harmonic magnitudes are divided by the interpolator's frequency response, so they stay accurate up to near $f_s/2$: in tests with synthetic signals, orders 3 to 39 at 5 kHz read within 0.01%. The time-domain RMS and power are not corrected; their error is negligible above a few kHz (about 0.01% at 1 kHz, 20 samples per cycle).
+- **Cost.** About 90 ns per sample with voltages and currents, 6 channels, including the Lua table reading: a 500-sample chunk at 10 kHz costs about 45 microseconds.
+
+## Chunked input {#chunked-input}
+
+`sig.pll` and `sig.grid` take either one sample or a chunk of samples in one `push`. A sample is an array of 3 values (`{va, vb, vc}`), or 6 with currents (`{va, vb, vc, ia, ib, ic}`). A chunk is a matrix, with one of two layouts, set by the `layout` option:
+
+| `layout` | Matrix | Typical source |
+|---|---|---|
+| `"phases"` (default) | 3 (or 6) rows, one per phase, N columns (samples) | `{"v": [[va...], [vb...], [vc...]]}` |
+| `"samples"` | N rows of 3 (or 6) values | `{"v": [[va, vb, vc], ...]}` |
+
+A wrong shape is an error ("3 values or a 3 x N matrix (one row per phase) expected", "... an N x 3 matrix expected"; 6 with currents).
+
+**All the phases must come in one field.** A dashboard script is bound to a single field of a topic ([dashboard](dashboard.qmd)), so it cannot gather `va` from one field and `vb` from another. A message such as `{"v": [[va...], [vb...], [vc...]]}`, sampled at 5 kHz and published every 100 ms, carries 500 samples per phase, and the script on field `v` receives a 3 x 500 matrix. With currents, send 6 rows in one field. Chunks may have any length and may differ between pushes; chunking only saves Lua calls. Pass the message time as `t`: it is the time of the first sample.
+
+The example below feeds the same 2 s of signal per sample and in 500-sample chunks.
+
+{{< include _gen/threephase/grid_chunked.md >}}
+
+Both give 49.9998 Hz and the same RMS values over 98 cycles. A complete power-quality script is in [dashboard recipes](dashboard.qmd#grid-monitor).

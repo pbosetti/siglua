@@ -110,6 +110,20 @@ In a stock Lua 5.4: `local sig = require "siglua"` (put `siglua.so` on `package.
 | `sig.resample{fs=, method="linear"/"hold", maxgap=1000}` | `r:push(x, t)` (t required) returns nil, or `{t={...}, x={...}}` for the grid times k/fs in (t_prev, t]; each x entry shaped as the input |
 | `sig.norm(v)`, `sig.dot(a, b)`, `sig.cross(a, b)` | number, number, 3-array |
 
+## Three-phase
+
+Phase order everywhere: a, b, c (arrays index 1, 2, 3). Chunk input (`pll`, `grid` push): one sample as an array `{va, vb, vc}` (with currents `{va, vb, vc, ia, ib, ic}`), or a chunk as a matrix: default `layout="phases"` is 3 (or 6) rows, one per phase, N columns; `layout="samples"` is N rows of 3 (or 6). All phases must come in one field (one push).
+
+| Function / constructor | Returns |
+|---|---|
+| `sig.clarke(abc [, mode="amplitude"/"power"])` | `{alpha, beta, zero}`; amplitude-invariant (balanced amplitude A gives a vector of length A) or power-invariant (orthonormal) |
+| `sig.iclarke(ab0 [, mode])` | `{a, b, c}`, exact inverse |
+| `sig.park(abc, theta [, mode])` | `{d, q, zero}`; for va = A cos(theta), balanced abc: d = A, q = 0 |
+| `sig.ipark(dq0, theta [, mode])` | `{a, b, c}` |
+| `sig.pq(v, i)` | p, q (two numbers), instantaneous (Akagi); balanced sinusoids: 3 Vrms Irms sin(phi) for q |
+| `sig.pll{fs=, f0=50, bw=20, layout="phases"}` | DSOGI-PLL; push(sample or chunk) returns the frequency (Hz); getters theta, freq, amp, amp_neg (nil before the first push); `reset()` |
+| `sig.grid{fs=, f0=50, vnom=nil, currents=false, harmonics=40, hwin=round(0.2 f0), bw=20, layout="phases", sag=0.9, swell=1.1, interruption=0.1, hyst=0.02}` | power-quality analyser (DSOGI-PLL, synchronous resampling at 128 points per cycle, FFT per cycle). `push(x [, t])` returns true when a cycle completed; `get()` per-cycle table (f, rocof, locked, rotation, v_rms, v_ll, urms_half, v_mag, v_ang, v_seq, v_unb, v_unb0, v_thd; with currents also i_*, p, q, s, pf, dpf, p_tot, q_tot, s_tot, pf_tot); `harmonics()` RMS per order over hwin cycles; `events()` sag/swell/interruption (IEC 61000-4-30, needs vnom), cleared by the call; `inst()` instantaneous p and q of the last push; `reset()` |
+
 ## Realtime notes
 
 - Memory is allocated only at construction and when the input shape changes.

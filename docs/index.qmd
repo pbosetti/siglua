@@ -4,7 +4,7 @@ subtitle: "Realtime signal processing for Lua, with a C++ core"
 description: "Running statistics, IIR/FIR filters, spectra and event detection for streams of scalars, vectors and matrices."
 ---
 
-siglua is a Lua 5.4 library for processing data streams one sample at a time. It covers running statistics, drift and change detection, digital filters, spectral analysis, event detection and timestamp handling. It works on scalars, vectors and matrices alike.
+siglua is a Lua 5.4 library for processing data streams one sample at a time. It covers running statistics, drift and change detection, digital filters, spectral analysis, event detection, timestamp handling and three-phase power quality. It works on scalars, vectors and matrices alike.
 
 It was written for the scripts of the [MADS dashboard](https://github.com/mads-net/mads_dashboard), where it is built in as the global `sig`, but it works in any Lua 5.4 or 5.5. The processing runs in C++, so a call costs the Lua VM a single instruction, and an object costs tens of nanoseconds per sample.
 
@@ -31,6 +31,7 @@ Plot.plot({
 | [Filters](filters.qmd) | `lowpass`, `highpass`, `butter`, `notch`, `sos`, `fir`, `fir_design`, `savgol`, `median`, `hampel`, `deriv`, `integ` |
 | [Spectral analysis and correlation](spectral.qmd) | `fft`, `ifft`, `amp`, `window`, `stft`, `welch`, `goertzel`, `peakfreq`, `acf`, `pacf`, `autocorr` |
 | [Events, time and vectors](events.qmd) | `peaks`, `schmitt`, `zerocross`, `time`, `rate`, `resample`, `norm`, `dot`, `cross` |
+| [Three-phase systems](threephase.qmd) | `clarke`, `iclarke`, `park`, `ipark`, `pq`, `pll`, `grid` |
 
 Start with [Concepts](concepts.qmd), which gives the rules all objects share: channels, time, errors and realtime behaviour. Then see [MADS dashboard](dashboard.qmd) for ready-made dashboard scripts.
 

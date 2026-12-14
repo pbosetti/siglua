@@ -23,7 +23,7 @@ include(FetchContent)
 # Core (C++20, no Lua) ########################################################
 add_library(siglua STATIC
   src/core/time.cpp src/core/stats.cpp src/core/filters.cpp
-  src/core/spectral.cpp src/core/events.cpp)
+  src/core/spectral.cpp src/core/events.cpp src/core/threephase.cpp)
 target_include_directories(siglua PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_compile_features(siglua PUBLIC cxx_std_20)
 set_target_properties(siglua PROPERTIES POSITION_INDEPENDENT_CODE ON)

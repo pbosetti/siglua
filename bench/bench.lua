@@ -69,3 +69,26 @@ for _, n in ipairs{1024, 1000} do
     print(string.format("sig.%s n=%d maxlag=64: %.1f us/call", f, n, (clock() - t0) * 1e6 / reps))
   end
 end
+
+-- three-phase: 10 kHz, 6 channels (V and I), published in chunks of 500 samples
+do
+  local fs, n = 10000, 500
+  local rows = {{}, {}, {}, {}, {}, {}}
+  for j = 1, n do
+    local th = 2 * math.pi * 50 * j / fs
+    for k = 0, 2 do
+      rows[k + 1][j] = 325 * math.cos(th - k * 2 * math.pi / 3)
+      rows[k + 4][j] = 14 * math.cos(th - k * 2 * math.pi / 3 - 0.5)
+    end
+  end
+  for _, cur in ipairs{false, true} do
+    local g = sig.grid{fs = fs, currents = cur, vnom = 230}
+    local x = cur and rows or {rows[1], rows[2], rows[3]}
+    local reps = 100
+    g:push(x)
+    local t0 = clock()
+    for _ = 1, reps do g:push(x); g:get() end
+    print(string.format("sig.grid %s chunk %d @ %d Hz: %.0f us/chunk, %.0f ns/sample",
+      cur and "V+I" or "V  ", n, fs, (clock() - t0) * 1e6 / reps, (clock() - t0) * 1e9 / (reps * n)))
+  end
+end

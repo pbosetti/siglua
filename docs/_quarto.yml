@@ -29,6 +29,8 @@ website:
             text: Spectral analysis and correlation
           - href: events.qmd
             text: Events, time and vectors
+          - href: threephase.qmd
+            text: Three-phase systems
       - href: dashboard.qmd
         text: MADS dashboard
     right:

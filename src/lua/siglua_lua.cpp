@@ -17,14 +17,17 @@ extern "C" {
 #include "siglua/filters.hpp"
 #include "siglua/spectral.hpp"
 #include "siglua/stats.hpp"
+#include "siglua/threephase.hpp"
 #include "siglua/time.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <cstring>
 #include <exception>
 #include <new>
 #include <numbers>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -1057,6 +1060,296 @@ int l_cross(lua_State *L) {
   return 1;
 }
 
+// Three-phase ---------------------------------------------------------------
+std::array<double, 3> read3(lua_State *L, int arg) {
+  luaL_argcheck(L, check_numbers(L, arg) == 3, arg, "3-vector expected");
+  return {num_at(L, arg, 0), num_at(L, arg, 1), num_at(L, arg, 2)};
+}
+
+bool opt_power(lua_State *L, int arg) {
+  static const char *const modes[] = {"amplitude", "power", nullptr};
+  return luaL_checkoption(L, arg, "amplitude", modes) == 1;
+}
+
+template <bool Inverse> int l_clarke(lua_State *L) {
+  const auto x = read3(L, 1);
+  const bool pi = opt_power(L, 2);
+  const auto y = Inverse ? iclarke(x[0], x[1], x[2], pi) : clarke(x[0], x[1], x[2], pi);
+  push_array(L, y.data(), 3);
+  return 1;
+}
+
+template <bool Inverse> int l_park(lua_State *L) {
+  const auto x = read3(L, 1);
+  const double th = luaL_checknumber(L, 2);
+  const bool pi = opt_power(L, 3);
+  const auto y = Inverse ? ipark(x[0], x[1], x[2], th, pi) : park(x[0], x[1], x[2], th, pi);
+  push_array(L, y.data(), 3);
+  return 1;
+}
+
+int l_pq(lua_State *L) {
+  const auto v = read3(L, 1), i = read3(L, 2);
+  const auto [p, q] = pq(v.data(), i.data());
+  lua_pushnumber(L, p);
+  lua_pushnumber(L, q);
+  return 2;
+}
+
+const char *const kLayouts[] = {"phases", "samples", nullptr};
+
+// Reads one sample (array of nch) or a chunk (matrix nch x N, or N x nch with
+// samples layout) into `in` as N consecutive samples of nch values. Returns N.
+std::size_t read_block(lua_State *L, int arg, std::vector<double> &in, std::size_t nch,
+                       bool samples) {
+  const Shape s = read_input(L, arg, in);
+  if (s.kind == Shape::array && s.cols == nch)
+    return 1;
+  if (s.kind == Shape::matrix && samples && s.cols == nch)
+    return s.rows;
+  if (s.kind == Shape::matrix && !samples && s.rows == nch) {
+    // transpose phases x N to N x phases, in place through the tail
+    const std::size_t n = s.cols;
+    in.resize(2 * nch * n);
+    for (std::size_t j = 0; j < n; ++j)
+      for (std::size_t k = 0; k < nch; ++k)
+        in[nch * n + j * nch + k] = in[k * n + j];
+    std::copy(in.begin() + std::ptrdiff_t(nch * n), in.end(), in.begin());
+    in.resize(nch * n);
+    return n;
+  }
+  luaL_argerror(L, arg,
+                samples ? lua_pushfstring(L, "%d values or an N x %d matrix expected",
+                                          int(nch), int(nch))
+                        : lua_pushfstring(L, "%d values or a %d x N matrix (one row per phase) expected",
+                                          int(nch), int(nch)));
+  return 0;
+}
+
+struct PllObj {
+  PllObj(double fs, double f0, double bw) : p(fs, f0, bw), fs(fs), f0(f0), bw(bw) {}
+  Pll p;
+  double fs, f0, bw;
+  bool samples = false, any = false;
+  std::vector<double> in;
+};
+
+struct GridObj {
+  explicit GridObj(const GridConfig &c) : g(c) {}
+  Grid g;
+  bool samples = false;
+  std::vector<double> in, ip, iq;
+};
+
+template <> constexpr const char *kName<PllObj> = "sig.pll";
+template <> constexpr const char *kName<GridObj> = "sig.grid";
+
+int l_pll(lua_State *L) {
+  const double fs = req_num(L, "fs"), f0 = opt_num(L, "f0", 50), bw = opt_num(L, "bw", 20);
+  const bool samples = opt_enum(L, "layout", 0, kLayouts) == 1;
+  return guard(L, [&] {
+    new_ud<PllObj>(L, fs, f0, bw)->samples = samples;
+    return 1;
+  });
+}
+
+int m_pll_push(lua_State *L) {
+  PllObj *o = self<PllObj>(L);
+  const std::size_t n = read_block(L, 2, o->in, 3, o->samples);
+  for (std::size_t j = 0; j < n; ++j)
+    o->p.push(o->in[3 * j], o->in[3 * j + 1], o->in[3 * j + 2]);
+  o->any = true;
+  lua_pushnumber(L, o->p.freq());
+  return 1;
+}
+
+template <double (Pll::*F)() const> int m_pll_get(lua_State *L) {
+  PllObj *o = self<PllObj>(L);
+  if (!o->any)
+    return lua_pushnil(L), 1;
+  lua_pushnumber(L, (o->p.*F)());
+  return 1;
+}
+
+int m_pll_reset(lua_State *L) {
+  PllObj *o = self<PllObj>(L);
+  o->p = Pll(o->fs, o->f0, o->bw);
+  o->any = false;
+  return 0;
+}
+
+int l_grid(lua_State *L) {
+  GridConfig c;
+  c.fs = req_num(L, "fs");
+  c.f0 = opt_num(L, "f0", 50);
+  c.vnom = opt_num(L, "vnom", NAN);
+  c.currents = opt_bool(L, "currents", false);
+  c.harmonics = int(opt_count(L, "harmonics", 40));
+  c.hwin = has_opt(L, "hwin") ? int(opt_count(L, "hwin", 1)) : 0;
+  c.bw = opt_num(L, "bw", 20);
+  c.sag = opt_num(L, "sag", c.sag);
+  c.swell = opt_num(L, "swell", c.swell);
+  c.interruption = opt_num(L, "interruption", c.interruption);
+  c.hyst = opt_num(L, "hyst", c.hyst);
+  const bool samples = opt_enum(L, "layout", 0, kLayouts) == 1;
+  return guard(L, [&] {
+    new_ud<GridObj>(L, c)->samples = samples;
+    return 1;
+  });
+}
+
+int m_grid_push(lua_State *L) {
+  GridObj *o = self<GridObj>(L);
+  const double t = opt_time(L, 3);
+  const bool cur = o->g.config().currents;
+  const std::size_t nch = cur ? 6 : 3;
+  const std::size_t n = read_block(L, 2, o->in, nch, o->samples);
+  if (cur) {
+    o->ip.resize(n);
+    o->iq.resize(n);
+  }
+  const double T = 1 / o->g.config().fs;
+  bool done = false;
+  for (std::size_t j = 0; j < n; ++j) {
+    const double *x = o->in.data() + nch * j;
+    done = o->g.push(x, cur ? x + 3 : nullptr, std::isnan(t) ? t : t + double(j) * T) || done;
+    if (cur)
+      std::tie(o->ip[j], o->iq[j]) = pq(x, x + 3);
+  }
+  lua_pushboolean(L, done);
+  return 1;
+}
+
+void set_num(lua_State *L, const char *k, double v) {
+  lua_pushnumber(L, v);
+  lua_setfield(L, -2, k);
+}
+
+void set_arr(lua_State *L, const char *k, const std::array<double, 3> &v) {
+  push_array(L, v.data(), 3);
+  lua_setfield(L, -2, k);
+}
+
+// Magnitudes and angles (degrees) of phasors, sequence magnitudes and
+// unbalance (percent), with prefix "v_" or "i_".
+void set_phasors(lua_State *L, const char *pre, const std::array<cplx, 3> &ph,
+                 const std::array<cplx, 3> &seq) {
+  char k[16];
+  std::array<double, 3> mag, ang, sm;
+  for (int i = 0; i < 3; ++i) {
+    mag[i] = std::abs(ph[i]);
+    ang[i] = std::arg(ph[i]) * 180 / std::numbers::pi;
+    sm[i] = std::abs(seq[i]);
+  }
+  std::snprintf(k, sizeof k, "%smag", pre), set_arr(L, k, mag);
+  std::snprintf(k, sizeof k, "%sang", pre), set_arr(L, k, ang);
+  std::snprintf(k, sizeof k, "%sseq", pre), set_arr(L, k, sm);
+  std::snprintf(k, sizeof k, "%sunb", pre), set_num(L, k, sm[1] > 0 ? 100 * sm[2] / sm[1] : NAN);
+  std::snprintf(k, sizeof k, "%sunb0", pre), set_num(L, k, sm[1] > 0 ? 100 * sm[0] / sm[1] : NAN);
+}
+
+int m_grid_get(lua_State *L) {
+  const GridObj *o = self<GridObj>(L);
+  const GridResult &r = o->g.result();
+  if (r.cycles == 0)
+    return lua_pushnil(L), 1;
+  lua_createtable(L, 0, 40);
+  set_num(L, "t", r.t);
+  set_num(L, "f", r.f);
+  set_num(L, "rocof", r.rocof);
+  lua_pushboolean(L, r.locked);
+  lua_setfield(L, -2, "locked");
+  lua_pushstring(L, r.rotation > 0 ? "abc" : "acb");
+  lua_setfield(L, -2, "rotation");
+  lua_pushinteger(L, lua_Integer(r.cycles));
+  lua_setfield(L, -2, "cycles");
+  set_arr(L, "v_rms", r.vrms);
+  set_arr(L, "v_ll", r.vll);
+  set_arr(L, "urms_half", r.urms_half);
+  set_phasors(L, "v_", r.v1, r.vseq);
+  if (r.hwindows)
+    set_arr(L, "v_thd", r.vthd);
+  if (o->g.config().currents) {
+    set_arr(L, "i_rms", r.irms);
+    set_phasors(L, "i_", r.i1, r.iseq);
+    if (r.hwindows)
+      set_arr(L, "i_thd", r.ithd);
+    set_arr(L, "p", r.p);
+    set_arr(L, "q", r.q);
+    set_arr(L, "s", r.s);
+    set_arr(L, "pf", r.pf);
+    set_arr(L, "dpf", r.dpf);
+    set_num(L, "p_tot", r.ptot);
+    set_num(L, "q_tot", r.qtot);
+    set_num(L, "s_tot", r.stot);
+    set_num(L, "pf_tot", r.pftot);
+  }
+  return 1;
+}
+
+int m_grid_harmonics(lua_State *L) {
+  const GridObj *o = self<GridObj>(L);
+  const GridResult &r = o->g.result();
+  if (r.hwindows == 0)
+    return lua_pushnil(L), 1;
+  const int H = o->g.config().harmonics;
+  lua_createtable(L, 0, 2);
+  for (int w = 0; w < (o->g.config().currents ? 2 : 1); ++w) {
+    lua_createtable(L, 3, 0);
+    for (int k = 0; k < 3; ++k) {
+      push_array(L, (w ? r.ih[k] : r.vh[k]) + 1, std::size_t(H));
+      lua_rawseti(L, -2, k + 1);
+    }
+    lua_setfield(L, -2, w ? "i" : "v");
+  }
+  return 1;
+}
+
+int m_grid_events(lua_State *L) {
+  GridObj *o = self<GridObj>(L);
+  auto &ev = o->g.events();
+  static const char *const types[] = {"sag", "swell", "interruption"};
+  lua_createtable(L, int(ev.size()), 0);
+  for (std::size_t i = 0; i < ev.size(); ++i) {
+    const GridEvent &e = ev[i];
+    lua_createtable(L, 0, 5);
+    lua_pushstring(L, types[e.type]);
+    lua_setfield(L, -2, "type");
+    set_num(L, "t", e.t);
+    set_num(L, "duration", e.duration);
+    set_num(L, "extreme", e.extreme);
+    char ph[4] = "";
+    for (int k = 0, j = 0; k < 3; ++k)
+      if (e.phases & (1u << k))
+        ph[j++] = char('a' + k);
+    lua_pushstring(L, ph);
+    lua_setfield(L, -2, "phases");
+    lua_rawseti(L, -2, lua_Integer(i + 1));
+  }
+  ev.clear();
+  return 1;
+}
+
+int m_grid_inst(lua_State *L) {
+  const GridObj *o = self<GridObj>(L);
+  if (o->ip.empty())
+    return lua_pushnil(L), 1;
+  lua_createtable(L, 0, 2);
+  push_array(L, o->ip.data(), o->ip.size());
+  lua_setfield(L, -2, "p");
+  push_array(L, o->iq.data(), o->iq.size());
+  lua_setfield(L, -2, "q");
+  return 1;
+}
+
+int m_grid_reset(lua_State *L) {
+  GridObj *o = self<GridObj>(L);
+  o->g.reset();
+  o->ip.clear();
+  o->iq.clear();
+  return 0;
+}
+
 } // namespace
 
 extern "C" int luaopen_siglua(lua_State *L) {
@@ -1141,6 +1434,22 @@ extern "C" int luaopen_siglua(lua_State *L) {
   const luaL_Reg res[] = {
       {"push", m_res_push}, {"reset", m_res_reset}, {nullptr, nullptr}};
   def_obj<ResObj>(L, res);
+  const luaL_Reg pll[] = {{"push", m_pll_push},
+                          {"reset", m_pll_reset},
+                          {"theta", m_pll_get<&Pll::theta>},
+                          {"freq", m_pll_get<&Pll::freq>},
+                          {"amp", m_pll_get<&Pll::amp>},
+                          {"amp_neg", m_pll_get<&Pll::amp_neg>},
+                          {nullptr, nullptr}};
+  def_obj<PllObj>(L, pll);
+  const luaL_Reg grid[] = {{"push", m_grid_push},
+                           {"reset", m_grid_reset},
+                           {"get", m_grid_get},
+                           {"harmonics", m_grid_harmonics},
+                           {"events", m_grid_events},
+                           {"inst", m_grid_inst},
+                           {nullptr, nullptr}};
+  def_obj<GridObj>(L, grid);
 
   static const luaL_Reg funcs[] = {
       {"stats", l_stats},
@@ -1182,6 +1491,13 @@ extern "C" int luaopen_siglua(lua_State *L) {
       {"norm", l_norm},
       {"dot", l_dot},
       {"cross", l_cross},
+      {"clarke", l_clarke<false>},
+      {"iclarke", l_clarke<true>},
+      {"park", l_park<false>},
+      {"ipark", l_park<true>},
+      {"pq", l_pq},
+      {"pll", l_pll},
+      {"grid", l_grid},
       {nullptr, nullptr}};
   luaL_newlib(L, funcs);
   lua_pushliteral(L, "0.1.0");
