@@ -28,6 +28,7 @@ extern "C" {
 #include <new>
 #include <numbers>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -400,7 +401,9 @@ template <class U> void def_obj(lua_State *L, const luaL_Reg *extra) {
     lua_pushcfunction(L, m_reset<U>);
     lua_setfield(L, -2, "reset");
   }
-  if constexpr (requires(typename U::chan c) { c.push(0.0, 0.0); }) {
+  // Not `requires(typename U::chan c)`: an invalid parameter type is a hard
+  // error before CWG2565 (clang < 16), not `false`.
+  if constexpr (requires { std::declval<typename U::chan &>().push(0.0, 0.0); }) {
     lua_pushcfunction(L, m_push<U>);
     lua_setfield(L, -2, "push");
   }
