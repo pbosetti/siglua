@@ -150,7 +150,15 @@ for (double x : samples) {
 Each class handles one channel; constructors throw `std::invalid_argument` on
 bad parameters. See the headers for the full list.
 
+## Author
+
+Paolo Bosetti, University of Trento.
+
 ## Credits
 
 The running statistics and the drift t-test follow
 [recurstats](https://github.com/pbosetti/recurstats).
+
+## License
+
+Released under the [Apache License 2.0](LICENSE).
