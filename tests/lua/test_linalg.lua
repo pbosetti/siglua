@@ -1,4 +1,4 @@
-local sig = require("siglua")
+-- runs under siglua_run, which provides the global `sig`
 local function near(a, b, tol, msg)
   tol = tol or 1e-9
   assert(type(a) == "number" and math.abs(a - b) <= tol, (msg or "near") .. ": got " .. tostring(a) .. " expected " .. tostring(b))
