@@ -232,6 +232,14 @@ See [three-phase systems](threephase.qmd#sig-grid).
 The 20% sag on all phases for 0.2 s is reported when it ends, with its duration and residual voltage
 (0.80 of `vnom`). `process` returns `nil` until the first cycle is complete.
 
+### Tracking a position with a Kalman filter {#kalman-track}
+
+A constant-velocity [Kalman filter](linalg.qmd#sig-kalman) on a position field `[x, y]` gives a smoothed position and a velocity. The messages are not evenly spaced, so `process` takes the step `dt` from the message time `t` and rebuilds the model with `set{F=, Q=}` before each `push`. The kalman filter is part of the Eigen-backed group: it exists only if siglua was built with `SIGLUA_WITH_EIGEN`.
+
+{{< include _gen/dashboard/kalman_track.md >}}
+
+The velocity estimate is (3.01, -1.53) against the true (3, -1.5). Choose `q` from the largest acceleration you expect, and `R` from the sensor noise; [`nis()`](linalg.qmd#sig-kalman) checks the choice.
+
 ## Performance and budget
 
 All `sig` calls run in C++. A script call is limited to about one million **Lua instructions**, and every

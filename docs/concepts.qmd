@@ -124,4 +124,5 @@ Everything runs in C++. A siglua call is a single function call for the Lua VM, 
 | MADS dashboard | Built in: every script has the global `sig` (see [MADS dashboard](dashboard.qmd)) |
 | Stock Lua 5.4 or 5.5 | `local sig = require "siglua"`, with `siglua.so` on `package.cpath` (see [Building](index.qmd#building)) |
 | Your own C/C++ host | Link `siglua_lua`, then `luaL_requiref(L, "sig", luaopen_siglua, 1); lua_pop(L, 1);` |
+| Without Eigen | Configure with `-DSIGLUA_WITH_EIGEN=OFF`: the [matrix, Kalman and RLS functions](linalg.qmd) disappear (test `if sig.kalman then`); `sig.lms` and `sig.polyval` remain |
 | C++ without Lua | Use the core classes in `include/siglua/*.hpp` directly |

@@ -20,6 +20,7 @@ cmake -S . -B build -G Ninja && cmake --build build && ctest --test-dir build
 |--------|---------|---------|
 | `SIGLUA_BUILD_TESTS` | ON at top level | Build `siglua_tests` |
 | `SIGLUA_BUILD_MODULE` | ON at top level, never on Windows | Build `siglua.so` for `require "siglua"` in a stock Lua 5.4 or 5.5 |
+| `SIGLUA_WITH_EIGEN` | ON | Build the Eigen-backed functions (matrices, `kalman`, `rls`, `polyfit`). Eigen 3.4 is found with `find_package` or fetched (header only). OFF drops them; `lms` and `polyval` stay |
 | `SIGLUA_LUA_TARGET` | empty | An existing Lua 5.4 library target to bind to (e.g. the dashboard's `dash_lua`). Empty: fetch Lua 5.4.7 |
 | `SIGLUA_MODULE_LUA_INCLUDE` | empty | Headers of the Lua that will load `siglua.so`, e.g. `/opt/homebrew/include/lua5.5` for a Homebrew Lua 5.5 (the module must match its interpreter's version). Empty: the bound Lua's (5.4.7) |
 
@@ -123,6 +124,24 @@ Phase order everywhere: a, b, c (arrays index 1, 2, 3). Chunk input (`pll`, `gri
 | `sig.pq(v, i)` | p, q (two numbers), instantaneous (Akagi); balanced sinusoids: 3 Vrms Irms sin(phi) for q |
 | `sig.pll{fs=, f0=50, bw=20, layout="phases"}` | DSOGI-PLL; push(sample or chunk) returns the frequency (Hz); getters theta, freq (averaged over one nominal cycle), amp, amp_neg (nil before the first push); `reset()` |
 | `sig.grid{fs=, f0=50, vnom=nil, currents=false, harmonics=40, hwin=round(0.2 f0), bw=20, layout="phases", sag=0.9, swell=1.1, interruption=0.1, hyst=0.02}` | power-quality analyser (DSOGI-PLL, synchronous resampling at 128 points per cycle, FFT per cycle). `push(x [, t])` returns true when a cycle completed; `get()` per-cycle table (f, rocof, locked, rotation, v_rms, v_ll, urms_half, v_mag, v_ang, v_seq, v_unb, v_unb0, v_thd; with currents also i_*, p, q, s, pf, dpf, p_tot, q_tot, s_tot, pf_tot); `harmonics()` RMS per order over hwin cycles; `events()` sag/swell/interruption (IEC 61000-4-30, needs vnom), cleared by the call; `inst()` instantaneous p and q of the last push; `reset()` |
+
+### Linear algebra and state estimation
+
+Matrices are tables of rows, arrays are column vectors, numbers are 1 x 1; singular input returns nil, shape errors raise. All but `lms` and `polyval` need `SIGLUA_WITH_EIGEN` (test `if sig.kalman then`).
+
+| Function | Returns |
+|---|---|
+| `sig.mul(A, B)`, `sig.transpose(A)` | product (array B gives an array), transpose (an array n gives 1 x n) |
+| `sig.solve(A, b)` | x with A x = b (A square, full-pivot LU), nil if singular |
+| `sig.inv(A)`, `sig.det(A)` | inverse (nil if singular), determinant |
+| `sig.lstsq(A, b)` | least-squares, minimum-norm if rank deficient; any shape |
+| `sig.chol(A)` | lower L with A = L L', nil if not positive definite |
+| `sig.svd(A)` | `{u, s, v}` thin SVD, s descending |
+| `sig.eig(A)` | `{values, vectors}` (symmetric: ascending, columns orthonormal); general: real parts plus `values_im`, `vectors_im` if complex |
+| `sig.polyfit(x, y, deg)`, `sig.polyval(c, x)` | ascending coefficients (deg 0..20); Horner evaluation (always available) |
+| `sig.kalman{F=, H=, Q=, R=, x0=0, P0=I, B=}` | linear Kalman filter. `push(z [, u])` (nil z: predict only) returns the state; `predict([u])`, `update(z)`, `state()`, `cov()`, `innovation()`, `nis()`, `set{F=, H=, Q=, R=, B=}`, `reset()` |
+| `sig.rls{n=, lambda=0.99, delta=100}` | recursive least squares. `push(x, d)` (x a number: delay line; an array of n: regressors) returns yhat, e; `weights()`, `error()`, `reset()` |
+| `sig.lms{n=, mu=0.5, normalized=true}` | (normalised) LMS, same interface as rls |
 
 ## Realtime notes
 

@@ -4,7 +4,7 @@ local b = {11, -16, 17}
 
 local x = sig.solve(A, b)            -- b is an array, so x is an array
 print("x", x)
-print("A x - b", sig.mul(A, x))       -- should reproduce b
+print("A x", sig.mul(A, x))           -- reproduces b
 local Ai = sig.inv(A)
 print("det", sig.det(A))
 local I, dev = sig.mul(A, Ai), 0

@@ -1,0 +1,282 @@
+---
+title: "Linear algebra and state estimation"
+description: "Small dense matrix functions, polynomial fits, a linear Kalman filter, recursive least squares and LMS adaptive filters"
+---
+
+This group has two parts: one-shot matrix functions (products, solves, least squares, decompositions, polynomial fits) and streaming estimators (a Kalman filter, recursive least squares and LMS) that update their estimate one sample at a time.
+
+**Matrix conventions.**
+
+- A matrix is a table of equal-length rows, row-major: `{{a, b}, {c, d}}`.
+- An array `{x, y, z}` is a **column vector** ($n \times 1$). A number is a $1 \times 1$ matrix.
+- Results are tables of rows. Where the right-hand side or the operand was an array, the result is an array.
+- A singular or not positive-definite input is a data condition: the function returns `nil`. A wrong shape is a programming error and raises an error such as `square matrix expected, got 1 x 3` (see [errors](concepts.qmd#errors)). NaN in a matrix is rejected.
+
+::: {.callout-note}
+Everything here except `sig.lms` and `sig.polyval` is built on Eigen and needs the `SIGLUA_WITH_EIGEN` CMake option (default ON; see [Building](index.qmd#building)). When it is OFF those functions do not exist, so a portable script can test for them: `if sig.kalman then ... end`. `sig.lms` and `sig.polyval` are always present.
+:::
+
+| Function / constructor | Purpose |
+|---|---|
+| [`sig.mul`](#sig-mul), [`sig.transpose`](#sig-mul) | Matrix product and transpose |
+| [`sig.solve`](#sig-solve) | Solve $A x = b$ (square $A$) |
+| [`sig.inv`](#sig-inv), [`sig.det`](#sig-inv) | Inverse and determinant |
+| [`sig.lstsq`](#sig-lstsq) | Least-squares (and minimum-norm) solution of any shape |
+| [`sig.chol`](#sig-chol) | Cholesky factor of a positive-definite matrix |
+| [`sig.svd`](#sig-svd) | Thin singular value decomposition |
+| [`sig.eig`](#sig-eig) | Eigenvalues and eigenvectors |
+| [`sig.polyfit`](#sig-polyfit), [`sig.polyval`](#sig-polyfit) | Least-squares polynomial and its evaluation |
+| [`sig.kalman`](#sig-kalman) | Linear Kalman filter |
+| [`sig.rls`](#sig-rls) | Recursive least squares with forgetting |
+| [`sig.lms`](#sig-lms) | Normalised or plain LMS adaptive filter |
+
+## `sig.mul(A, B)` and `sig.transpose(A)` {#sig-mul}
+
+`sig.mul(A, B)` returns $A B$; if `B` is an array the result is an array. `sig.transpose(A)` returns the transposed matrix; an array of $n$ values becomes a $1 \times n$ matrix `{{...}}`. A mismatch such as `2 rows expected (A is 1 x 2), got 3` raises an error.
+
+The matrix functions below are one-shot: they allocate their result, so call them at setup or at a modest rate, not on every sample of a fast stream (use the objects for that).
+
+## `sig.solve(A, b)` {#sig-solve}
+
+Solves $A x = b$ for a square $A$ by LU decomposition with full pivoting. `b` is an array (the result is an array) or a matrix with several right-hand sides in its columns. It returns `nil` when $A$ is singular. For a non-square or rank-deficient system use [`lstsq`](#sig-lstsq).
+
+## `sig.inv(A)` and `sig.det(A)` {#sig-inv}
+
+`sig.inv(A)` returns the inverse of a square matrix, or `nil` if it is singular. `sig.det(A)` returns the determinant, 0 for a singular matrix. Prefer `solve` to `inv(A) * b`: it is cheaper and more accurate.
+
+{{< include _gen/linalg/solve_inv.md >}}
+
+The solution is $(1, -2, 3)$, $A x$ reproduces $b$, the determinant is 36, and $A A^{-1}$ differs from the identity by $2.2 \times 10^{-16}$ at most. A rank-1 matrix gives `nil`, not an error.
+
+## `sig.lstsq(A, b)` {#sig-lstsq}
+
+Returns $x$ minimising $\lVert A x - b \rVert$, for $A$ of any shape $m \times n$, by complete orthogonal decomposition. With more equations than unknowns it is the least-squares fit; when $A$ is rank deficient or underdetermined it returns the solution of **minimum norm**. `b` is an array or a matrix.
+
+{{< include _gen/linalg/lstsq_line.md >}}
+
+The line fit of a noisy $y = 2 + 0.5\,t$ gives $(1.997, 0.502)$, identical to `polyfit` of degree 1. The underdetermined $x_1 + x_2 = 2$ gives the minimum-norm $(1, 1)$.
+
+## `sig.chol(A)` {#sig-chol}
+
+Returns the lower-triangular $L$ with $A = L L^\top$, for a symmetric positive-definite $A$. Only the lower triangle of $A$ is read. It returns `nil` if $A$ is not positive definite, which makes it a cheap test of that property, and the factor can colour noise: if $z$ is a vector of independent unit-variance samples, $L z$ has covariance $A$.
+
+## `sig.svd(A)` {#sig-svd}
+
+The thin singular value decomposition of an $m \times n$ matrix, $k = \min(m, n)$:
+
+$$A = U\,\mathrm{diag}(s)\,V^\top$$
+
+It returns a record `{u = m x k, s = {k values, descending}, v = n x k}`. The rank is the number of singular values above a tolerance, and the condition number is $s_1 / s_k$.
+
+{{< include _gen/linalg/svd_rank.md >}}
+
+The third column is $2\cdot$column 2 $-$ column 1, so the third singular value is at rounding level ($1.1\times10^{-15}$) against 25.46 and 1.29: the rank is 2, and the condition number of the nonzero part is 19.73. The product $U\,\mathrm{diag}(s)\,V^\top$ gives back the matrix.
+
+## `sig.eig(A)` {#sig-eig}
+
+Eigenvalues and eigenvectors of a square matrix.
+
+- If $A$ is symmetric (within $10^{-12}$ relative) the result is `{values, vectors}`, `values` **ascending** and `vectors` an orthonormal matrix whose **columns** are the eigenvectors.
+- Otherwise a general solver is used: `values` and `vectors` hold the real parts, in unspecified order, and `values_im`, `vectors_im` are added when any eigenvalue is complex.
+
+The classic use is principal axes: the eigenvectors of a covariance matrix (see [`sig.cov`](statistics.qmd)) are the axes of the scatter, and the square roots of the eigenvalues are the standard deviations along them.
+
+{{< include _gen/linalg/eig_axes.md >}}
+
+The cloud was built with its major axis at 30 degrees and standard deviations 1.22 and 0.204; the estimate from 2000 points is 30.45 degrees and 1.238, 0.203 (the largest eigenvalue is last). A 90-degree rotation matrix is not symmetric and has eigenvalues $\pm i$, reported in `values_im`.
+
+## `sig.polyfit(x, y, deg)` and `sig.polyval(c, x)` {#sig-polyfit}
+
+`sig.polyfit` fits a polynomial of degree `deg` (0 to 20) by least squares (QR) through the points `(x[i], y[i])`; it needs more points than `deg`. It returns `{c0, c1, ..., cdeg}` for
+
+$$p(x) = c_0 + c_1 x + c_2 x^2 + \dots + c_d x^d$$
+
+Powers are **ascending**, the opposite of numpy. For epoch timestamps, subtract the first time before fitting, otherwise the powers of a large number ruin the conditioning.
+
+`sig.polyval(c, x)` evaluates by Horner's rule: a number gives a number, an array an array. It is always available.
+
+{{< include _gen/linalg/polyfit_quad.md >}}
+
+The coefficients of the true $1 - 2t + 0.8t^2$ come back as $(0.996, -1.990, 0.796)$; at $t = 1.5$ the fit is $-0.198$ against $-0.2$, and the apex $-c_1 / 2c_2$ is at 1.250 (true 1.25).
+
+## `sig.kalman{F, H, Q, R, ...}` {#sig-kalman}
+
+A linear Kalman filter for the model
+
+$$x_k = F x_{k-1} + B u_k + w_k,\quad w_k \sim \mathcal{N}(0, Q), \qquad z_k = H x_k + v_k,\quad v_k \sim \mathcal{N}(0, R)$$
+
+with $n$ states ($F$ is $n\times n$), $m$ measurements ($H$ is $m\times n$) and optionally $p$ controls ($B$ is $n\times p$). Each `push` runs the two steps:
+
+$$\text{predict: } \hat x^- = F\hat x + B u, \quad P^- = F P F^\top + Q$$
+
+$$\text{update: } S = H P^- H^\top + R,\quad K = P^- H^\top S^{-1},\quad \hat x = \hat x^- + K\,(z - H\hat x^-)$$
+
+The covariance update uses the Joseph form, so $P$ stays symmetric and positive semi-definite.
+
+| Option | Default | Meaning |
+|---|---|---|
+| `F` | required | State transition, $n \times n$ (a number if $n = 1$) |
+| `H` | required | Measurement matrix, $m \times n$ |
+| `Q` | required | Process noise covariance, $n \times n$ |
+| `R` | required | Measurement noise covariance, $m \times m$ |
+| `x0` | zeros | State **before the first push** |
+| `P0` | identity | Covariance **before the first push** |
+| `B` | none | Control matrix, $n \times p$; enables the `u` argument |
+
+Numbers are accepted for $1\times1$ matrices. A wrong size raises an error (`kalman: Q must be 2 x 2`), a missing option too (`option 'R' is required`).
+
+`x0` and `P0` describe the filter before it has seen anything: the first `push` predicts from them (applying $F$ and adding $Q$) and then updates. With a large `P0` the first measurement dominates; with a small one the filter keeps trusting `x0`.
+
+**`push(z [, u])`** performs predict then update and returns the new state: a number when $n = 1$, otherwise an array. `z` is a number or an array of $m$ values; `u` (an array of $p$ values) is used in the prediction when given. `push(nil)` is a prediction only, for a **missing measurement**. It raises an error, `kalman: H P H' + R is not positive definite`, if the innovation covariance is singular (for instance $R = 0$ and $P = 0$).
+
+| Method | Returns |
+|---|---|
+| `push(z [, u])` | State after predict and update (predict only if `z` is nil) |
+| `predict([u])` | Time update alone; returns the state |
+| `update(z)` | Measurement update alone; returns the state |
+| `state()` | State, number if $n = 1$ else array |
+| `cov()` | Covariance $P$, always an $n \times n$ matrix |
+| `innovation()` | $z - H\hat x^-$ of the last update (number if $m = 1$); `nil` before the first update |
+| `nis()` | Normalised innovation squared of the last update; `nil` before the first update |
+| `set{F=, H=, Q=, R=, B=}` | Replace model matrices (same sizes) before the next push |
+| `reset()` | Back to `x0` and `P0` |
+
+### Scalar example
+
+A random-walk model ($F = H = 1$) tracks a level; $Q$ sets how fast the level may move, $R$ is the measurement variance. The smaller $Q/R$, the stronger the smoothing and the slower the response to a step.
+
+{{< include _gen/linalg/kalman_level.md >}}
+
+```{ojs}
+//| echo: false
+kf_level = FileAttachment("_data/linalg/kalman_level.csv").csv({typed: true})
+Plot.plot({
+  height: 260, grid: true, color: {legend: true},
+  x: {label: "sample"}, y: {label: null},
+  marks: [Plot.line(kf_level.flatMap(d => ["z", "x"].map(k => ({t: d.t, series: k, v: d[k]}))), {x: "t", y: "v", stroke: "series"})]
+})
+```
+
+The measurement noise is 0.2 (R = 0.04). After the step at sample 200 the estimate reads 1.65 at sample 220 and 1.99 at 300, and its rms error over the last 100 samples is 0.022, a factor 9 below the measurement noise. The steady-state variance `cov()[1][1]` is 0.00195.
+
+### Consistency check: NIS
+
+The normalised innovation squared $\nu^\top S^{-1} \nu$ is chi-square distributed with $m$ degrees of freedom when the model is right, so its mean is $m$. A mean far above $m$ means the filter is over-confident ($R$ or $Q$ too small, or an unmodelled motion); far below, it is too cautious. `nis()` is `nil` before the first update.
+
+{{< include _gen/linalg/kalman_nis.md >}}
+
+With the right $R$ the mean NIS is 0.93 (target 1, $m = 1$); a ten times too small $R$ gives 8.99, and a ten times too large one 0.099. Tune $Q$ and $R$ until the mean sits near $m$.
+
+### Irregular sampling
+
+When samples are not equally spaced, $F$ and $Q$ depend on the interval $\Delta t$ and must be rebuilt for every step with `set{F=, Q=}` before the `push`. For a constant-velocity model of one axis, $x = (p, v)$:
+
+$$F(\Delta t) = \begin{pmatrix}1 & \Delta t\\ 0 & 1\end{pmatrix}, \qquad Q(\Delta t) = q\begin{pmatrix}\Delta t^3/3 & \Delta t^2/2\\ \Delta t^2/2 & \Delta t\end{pmatrix}$$
+
+the discrete white-noise-acceleration model, where $q$ is the power spectral density of the acceleration noise. The example tracks a 2D position (state $p_x, p_y, v_x, v_y$) measured at random intervals of 0.05 to 0.15 s.
+
+{{< include _gen/linalg/kalman_cv.md >}}
+
+```{ojs}
+//| echo: false
+kf_cv = FileAttachment("_data/linalg/kalman_cv.csv").csv({typed: true})
+Plot.plot({
+  height: 260, grid: true, color: {legend: true},
+  x: {label: "x"}, y: {label: "y"},
+  marks: [Plot.line(kf_cv, {x: "tx", y: "ty", stroke: () => "true"}), Plot.dot(kf_cv, {x: "ex", y: "ey", stroke: () => "estimate", r: 1.5})]
+})
+```
+
+The true velocity is $(3, -1.5)$; the filter reports $(3.20, -1.82)$ at the end, with a standard deviation of 0.49 from $P$ (so the error is within one sigma). After the first 100 samples the position error is 0.20 rms against a measurement noise of about 0.29 per axis. Choose $q$ from the largest acceleration you expect: a larger $q$ follows manoeuvres faster and passes more noise.
+
+### Missing measurements
+
+`push(nil)` advances the state with the model and the covariance grows by $Q$ at each step, which is the right behaviour for a dropout: the estimate coasts, and the next real measurement is weighted by the increased uncertainty. With irregular sampling call `set{F=, Q=}` for the gap's $\Delta t$ before `push(nil)` as well.
+
+**Cost.** No allocation per step. From Lua a scalar `push` costs about 160 ns, and one with $n = 4$, $m = 2$ about 390 ns.
+
+## `sig.rls{n, lambda, delta}` {#sig-rls}
+
+Recursive least squares: it estimates weights $w$ so that $d \approx w^\top\varphi$ with the least squared error over the past, each sample weighted by $\lambda^{\text{age}}$:
+
+$$e_k = d_k - w^\top\varphi_k, \qquad K = \frac{P\varphi}{\lambda + \varphi^\top P\varphi}, \qquad w \leftarrow w + K e_k, \qquad P \leftarrow \frac{1}{\lambda}\left(P - K\varphi^\top P\right)$$
+
+| Option | Default | Meaning |
+|---|---|---|
+| `n` | required | Number of weights |
+| `lambda` | 0.99 | Forgetting factor, $0 < \lambda \le 1$; 1 means no forgetting. Memory is about $1/(1-\lambda)$ samples |
+| `delta` | 100 | $P$ starts at $\delta I$ |
+
+`delta` acts as a prior: $P_0 = \delta I$ is equivalent to a regularisation of weight $1/\delta$ on the weights. At the default the estimate carries a small bias from it (of order $10^{-5}$ after a few hundred samples, even with $\lambda = 1$ and no noise), so do not expect exact identification. A larger `delta` (for example $10^4$ to $10^8$) converges faster and closer at the start when the regressors are well scaled; with very large regressors or very large `delta` the first steps can be numerically rough.
+
+**`push(x, d)`** returns two numbers, `yhat, e`: the a-priori prediction $w^\top\varphi$ and the error $d - \hat y$ (both before the update of the weights). Then the weights are updated. `x` has two forms:
+
+- a **number**: it enters an internal tapped delay line of $n$ samples, so $\varphi = (x_k, x_{k-1}, \dots, x_{k-n+1})$ and the filter is an adaptive FIR filter. Use it for system identification, noise cancellation and linear prediction (with $x$ the previous sample). A NaN or infinite `x` raises an error (`finite number expected`);
+- an **array of $n$ values**: $\varphi$ itself, for an online linear regression.
+
+| Method | Returns |
+|---|---|
+| `push(x, d)` | `yhat, e` |
+| `weights()` | Array of $n$ weights |
+| `error()` | Last error $e$; `nil` before the first push |
+| `reset()` | Weights and delay line to 0, $P = \delta I$ |
+
+{{< include _gen/linalg/rls_fir.md >}}
+
+The input is white noise through a 4-tap system. The first error is 0.43, the tenth 0.0052, and after 300 samples the weights are $(0.4995, -0.2994, 0.2002, 0.0998)$ against the truth $(0.5, -0.3, 0.2, 0.1)$, the 0.01-wide observation noise limiting the last digits. RLS converges in a few times $n$ samples, much faster than LMS, for a cost of $O(n^2)$ per push.
+
+### Forgetting
+
+With $\lambda < 1$ old samples fade, so the weights follow a changing system at the price of a noisier estimate. Here $y = a u + 0.5$ with $a$ jumping from 1 to 3 at sample 500; the regressor array is `{u, 1}`.
+
+{{< include _gen/linalg/rls_forget.md >}}
+
+```{ojs}
+//| echo: false
+rls_f = FileAttachment("_data/linalg/rls_forget.csv").csv({typed: true})
+Plot.plot({
+  height: 240, grid: true, color: {legend: true},
+  x: {label: "sample"}, y: {label: "estimate of a"},
+  marks: [Plot.line(rls_f.flatMap(d => ["a_forget", "a_full"].map(k => ({k: d.k, series: k, v: d[k]}))), {x: "k", y: "v", stroke: "series"}), Plot.ruleY([1, 3], {strokeDasharray: "4,3"})]
+})
+```
+
+Fifty samples after the jump the filter with $\lambda = 0.98$ is at 2.23 (it reaches 3.001 by sample 1000), while the filter with $\lambda = 1$ is at 1.17 and only at 2.01 at the end: it averages the two regimes. Choose $\lambda$ from the time scale of the changes, and expect more estimate noise as $\lambda$ decreases.
+
+**Cost.** About 170 ns per push for $n = 16$ ($O(n^2)$). No allocation per step.
+
+## `sig.lms{n, mu, normalized}` {#sig-lms}
+
+The least-mean-squares adaptive filter: a stochastic-gradient relative of RLS with $O(n)$ cost and no matrix. The normalised form (default) is
+
+$$e_k = d_k - w^\top\varphi_k, \qquad w \leftarrow w + \mu\,\frac{e_k\,\varphi_k}{10^{-9} + \varphi_k^\top\varphi_k}$$
+
+and the plain form (`normalized = false`) is $w \leftarrow w + \mu\, e_k \varphi_k$.
+
+| Option | Default | Meaning |
+|---|---|---|
+| `n` | required | Number of weights |
+| `mu` | 0.5 | Step size. Normalised: $0 < \mu < 2$. Plain: $\mu > 0$, and it must be small |
+| `normalized` | `true` | Normalise the step by the regressor energy |
+
+`push(x, d)`, `weights()`, `error()` and `reset()` are as for [`rls`](#sig-rls), including the two forms of `x` (a number goes through the internal delay line of $n$ samples, and a non-finite one raises an error).
+
+**Choosing $\mu$.** A large $\mu$ converges fast but leaves a noisy residual; a small $\mu$ is quiet but slow. The normalised form is stable for $0<\mu<2$ whatever the input level, so start from 0.1 to 0.5 and lower it if the output is noisy. The plain form needs $\mu < 2/(n \cdot \text{power of }\varphi)$, so it depends on the signal level; use it only when the level is known.
+
+**Noise cancellation.** A reference measures a noise at its source, and the same noise reaches the primary sensor through an unknown path, added to the wanted signal. The filter learns the path from the reference, and its error $e = d - \hat y$ is the signal with the noise removed. Here a 20 Hz tone is buried under noise through a 6-tap path:
+
+{{< include _gen/linalg/lms_anc.md >}}
+
+```{ojs}
+//| echo: false
+lms_d = FileAttachment("_data/linalg/lms_anc.csv").csv({typed: true})
+Plot.plot({
+  height: 260, grid: true, color: {legend: true},
+  x: {label: "t (s)"}, y: {label: null},
+  marks: [Plot.line(lms_d.flatMap(d => ["d", "e"].map(k => ({t: d.t, series: k, v: d[k]}))), {x: "t", y: "v", stroke: "series"})]
+})
+```
+
+The rms error of the recovered tone against the true one is 0.475 over the first 500 samples and 0.0078 over the last 500 (the tone has rms 0.707). The weights converge to the path $(0.8, -0.4, 0.25, 0.1, -0.05, 0.02)$ within 0.007, and the two extra taps to about 0. The tone itself disturbs the adaptation: with $\mu = 0.01$ the weights wander by about 0.05, which is why $\mu$ is small here. RLS converges faster on the same problem but costs $O(n^2)$.
+
+**Cost.** About 70 ns per push for $n = 16$. No allocation per step.

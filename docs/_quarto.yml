@@ -31,6 +31,8 @@ website:
             text: Events, time and vectors
           - href: threephase.qmd
             text: Three-phase systems
+          - href: linalg.qmd
+            text: Linear algebra and state estimation
       - href: dashboard.qmd
         text: MADS dashboard
     right:
