@@ -13,6 +13,7 @@ if(PROJECT_IS_TOP_LEVEL AND NOT WIN32)
   set(_module_default ON)
 endif()
 option(SIGLUA_BUILD_MODULE "Build siglua.so for require() in a stock Lua 5.4" ${_module_default})
+option(SIGLUA_WITH_EIGEN "Linear algebra, Kalman filter and RLS (Eigen 3.4, header only)" ON)
 set(SIGLUA_LUA_TARGET "" CACHE STRING
     "Existing Lua 5.4 library target to bind to (e.g. dash_lua); empty: fetch Lua 5.4.7")
 set(SIGLUA_MODULE_LUA_INCLUDE "" CACHE PATH
@@ -27,6 +28,24 @@ add_library(siglua STATIC
 target_include_directories(siglua PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_compile_features(siglua PUBLIC cxx_std_20)
 set_target_properties(siglua PROPERTIES POSITION_INDEPENDENT_CODE ON)
+if(SIGLUA_WITH_EIGEN)
+  find_package(Eigen3 3.4 QUIET NO_MODULE) # e.g. the dashboard's or a system one
+  if(TARGET Eigen3::Eigen)
+    set(_eigen Eigen3::Eigen)
+  else()
+    FetchContent_Declare(siglua_eigen
+      SOURCE_SUBDIR _no_cmake # header only
+      URL https://gitlab.com/libeigen/eigen/-/archive/3.4.0/eigen-3.4.0.tar.gz
+      URL_HASH SHA256=8586084f71f9bde545ee7fa6d00288b264a2b7ac3607b974e54d13e7162c1c72)
+    FetchContent_MakeAvailable(siglua_eigen)
+    add_library(siglua_eigen INTERFACE)
+    target_include_directories(siglua_eigen SYSTEM INTERFACE ${siglua_eigen_SOURCE_DIR})
+    set(_eigen siglua_eigen)
+  endif()
+  target_sources(siglua PRIVATE src/core/linalg.cpp)
+  target_link_libraries(siglua PUBLIC ${_eigen})
+  target_compile_definitions(siglua PUBLIC SIGLUA_HAS_EIGEN EIGEN_MPL2_ONLY)
+endif()
 if(MSVC)
   target_compile_options(siglua PRIVATE /W4)
 else()

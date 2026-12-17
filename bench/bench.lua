@@ -92,3 +92,24 @@ do
       cur and "V+I" or "V  ", n, fs, (clock() - t0) * 1e6 / reps, (clock() - t0) * 1e9 / (reps * n)))
   end
 end
+
+-- adaptive filters and Kalman (one push = one sample)
+do
+  local reps = 100000
+  local function time(name, obj, f)
+    local t0 = clock()
+    for i = 1, reps do f(obj, i) end
+    print(string.format("%-28s %6.0f ns/push", name, (clock() - t0) * 1e9 / reps))
+  end
+  time("sig.lms n=16 (delay line)", sig.lms{n = 16}, function(o, i) o:push(scal[i % 64 + 1], scal[(i + 3) % 64 + 1]) end)
+  if sig.rls then
+    time("sig.rls n=16 (delay line)", sig.rls{n = 16}, function(o, i) o:push(scal[i % 64 + 1], scal[(i + 3) % 64 + 1]) end)
+    local cv = sig.kalman{F = {{1, 0, 0.1, 0}, {0, 1, 0, 0.1}, {0, 0, 1, 0}, {0, 0, 0, 1}},
+                          H = {{1, 0, 0, 0}, {0, 1, 0, 0}}, Q = {{1e-3, 0, 0, 0}, {0, 1e-3, 0, 0}, {0, 0, 1e-3, 0}, {0, 0, 0, 1e-3}},
+                          R = {{0.25, 0}, {0, 0.25}}}
+    local z = {0, 0}
+    time("sig.kalman n=4 m=2", cv, function(o, i) z[1], z[2] = scal[i % 64 + 1], scal[(i + 7) % 64 + 1]; o:push(z) end)
+    local k1 = sig.kalman{F = 1, H = 1, Q = 1e-4, R = 0.1}
+    time("sig.kalman scalar", k1, function(o, i) o:push(scal[i % 64 + 1]) end)
+  end
+end

@@ -138,4 +138,21 @@ private:
   double _xp = NAN, _y = 0;
 };
 
+/// (Normalised) least-mean-squares adaptive linear filter: predicts y as
+/// w . phi, then w += mu e phi / (eps + phi . phi) (normalised) or mu e phi.
+class Lms {
+public:
+  Lms(std::size_t n, double mu = 0.5, bool normalized = true, double eps = 1e-9);
+  /// A-priori prediction w . phi (phi: n values), then the weight update.
+  double push(const double *phi, double y);
+  const std::vector<double> &weights() const { return _w; }
+  double error() const { return _e; } ///< a-priori error of the last push
+  void reset();
+
+private:
+  std::vector<double> _w;
+  double _mu, _eps, _e = NAN;
+  bool _norm;
+};
+
 } // namespace siglua

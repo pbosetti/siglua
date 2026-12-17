@@ -341,4 +341,25 @@ double Integ::push(double x, double t) {
   return _y;
 }
 
+Lms::Lms(std::size_t n, double mu, bool normalized, double eps)
+    : _w(n, 0.0), _mu(mu), _eps(eps), _norm(normalized) {
+  if (n == 0) throw std::invalid_argument("lms: n must be >= 1");
+  if (!(mu > 0) || (normalized && !(mu < 2)))
+    throw std::invalid_argument(normalized ? "lms: need 0 < mu < 2" : "lms: need mu > 0");
+}
+
+double Lms::push(const double *phi, double y) {
+  double yh = 0, pp = 0;
+  for (std::size_t i = 0; i < _w.size(); ++i) yh += _w[i] * phi[i], pp += phi[i] * phi[i];
+  _e = y - yh;
+  const double g = _norm ? _mu * _e / (_eps + pp) : _mu * _e;
+  for (std::size_t i = 0; i < _w.size(); ++i) _w[i] += g * phi[i];
+  return yh;
+}
+
+void Lms::reset() {
+  std::fill(_w.begin(), _w.end(), 0.0);
+  _e = NAN;
+}
+
 } // namespace siglua

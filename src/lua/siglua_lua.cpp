@@ -19,6 +19,9 @@ extern "C" {
 #include "siglua/stats.hpp"
 #include "siglua/threephase.hpp"
 #include "siglua/time.hpp"
+#ifdef SIGLUA_HAS_EIGEN
+#include "siglua/linalg.hpp"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -34,9 +37,10 @@ extern "C" {
 namespace {
 using namespace siglua;
 
-// Raises f()'s exception message as a Lua error (on argument 1), after f's
-// locals are gone.
-template <class F> int guard(lua_State *L, F &&f) {
+// Raises f()'s exception message as a Lua error, after f's locals are gone:
+// on argument `arg` (constructors and functions: 1 holds what was invalid),
+// or a plain error when arg is 0 (methods: a data condition).
+template <class F> int guard(lua_State *L, F &&f, int arg = 1) {
   char err[256] = "";
   int nret = 0;
   try {
@@ -44,8 +48,8 @@ template <class F> int guard(lua_State *L, F &&f) {
   } catch (const std::exception &e) {
     std::snprintf(err, sizeof err, "%s", e.what());
   }
-  if (*err) // constructors and functions: argument 1 holds what was invalid
-    return luaL_argerror(L, 1, err);
+  if (*err)
+    return arg ? luaL_argerror(L, arg, err) : luaL_error(L, "%s", err);
   return nret;
 }
 
@@ -1353,6 +1357,473 @@ int m_grid_reset(lua_State *L) {
   return 0;
 }
 
+// Adaptive filters and linear algebra -----------------------------------------
+// LMS and RLS: push(x, d), x a number (tapped delay line of n samples, newest
+// first) or an array of n regressors; returns the a-priori prediction and error.
+template <class T> struct AdaptObj {
+  AdaptObj(T filt, std::size_t n) : f(std::move(filt)), line(n, 0.0) {}
+  T f;
+  std::vector<double> in, line;
+};
+template <> constexpr const char *kName<AdaptObj<Lms>> = "sig.lms";
+
+template <class T> int m_adapt_push(lua_State *L) {
+  auto *o = self<AdaptObj<T>>(L);
+  const double d = luaL_checknumber(L, 3);
+  luaL_argcheck(L, std::isfinite(d), 3, "finite number expected");
+  const double *phi;
+  if (lua_type(L, 2) == LUA_TNUMBER) {
+    const double x = lua_tonumber(L, 2);
+    luaL_argcheck(L, std::isfinite(x), 2, "finite number expected");
+    std::copy_backward(o->line.begin(), o->line.end() - 1, o->line.end());
+    o->line[0] = x;
+    phi = o->line.data();
+  } else {
+    const Shape s = read_input(L, 2, o->in);
+    if (s.kind != Shape::array || s.cols != o->line.size())
+      return luaL_argerror(L, 2, lua_pushfstring(L, "number or array of %d values expected",
+                                                 int(o->line.size())));
+    phi = o->in.data();
+  }
+  lua_pushnumber(L, o->f.push(phi, d));
+  lua_pushnumber(L, o->f.error());
+  return 2;
+}
+
+template <class T> int m_adapt_weights(lua_State *L) {
+  const auto &w = self<AdaptObj<T>>(L)->f.weights();
+  push_array(L, w.data(), std::size_t(w.size()));
+  return 1;
+}
+
+template <class T> int m_adapt_error(lua_State *L) {
+  const double e = self<AdaptObj<T>>(L)->f.error();
+  return std::isnan(e) ? (lua_pushnil(L), 1) : (lua_pushnumber(L, e), 1);
+}
+
+template <class T> int m_adapt_reset(lua_State *L) {
+  auto *o = self<AdaptObj<T>>(L);
+  o->f.reset();
+  std::fill(o->line.begin(), o->line.end(), 0.0);
+  return 0;
+}
+
+int l_lms(lua_State *L) {
+  const std::size_t n = opt_count(L, "n", NAN);
+  const double mu = opt_num(L, "mu", 0.5);
+  const bool norm = opt_bool(L, "normalized", true);
+  return guard(L, [&] { return new_ud<AdaptObj<Lms>>(L, Lms(n, mu, norm), n), 1; });
+}
+
+// c: coefficients c_0..c_deg (ascending powers); x: number or array.
+int l_polyval(lua_State *L) {
+  const std::size_t nc = check_numbers(L, 1);
+  luaL_argcheck(L, nc > 0, 1, "coefficients expected");
+  auto horner = [&](double x) {
+    double y = 0;
+    for (std::size_t k = nc; k-- > 0;) y = y * x + num_at(L, 1, k);
+    return y;
+  };
+  if (lua_type(L, 2) == LUA_TNUMBER)
+    return lua_pushnumber(L, horner(lua_tonumber(L, 2))), 1;
+  const std::size_t n = check_numbers(L, 2);
+  lua_createtable(L, int(n), 0);
+  for (std::size_t i = 0; i < n; ++i) {
+    lua_pushnumber(L, horner(num_at(L, 2, i)));
+    lua_rawseti(L, -2, lua_Integer(i + 1));
+  }
+  return 1;
+}
+
+#ifdef SIGLUA_HAS_EIGEN
+using RMat = Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>;
+
+// Lua-owned scratch memory: nothing leaks when a Lua error longjmps.
+double *scratch(lua_State *L, std::size_t n) {
+  return static_cast<double *>(lua_newuserdatauv(L, std::max<std::size_t>(n, 1) * sizeof(double), 0));
+}
+
+// A matrix (table of equal rows), an array (a column vector: vec) or a number
+// (1 x 1). d == nullptr: absent (only for options).
+struct MatArg {
+  const double *d = nullptr;
+  int rows = 0, cols = 0;
+  bool vec = false;
+  Eigen::Map<const RMat> map() const { return {d, rows, cols}; }
+  Vec v() const { return Eigen::Map<const Vec>(d, rows * cols); }
+};
+
+// Reads the value at `idx` (copied row-major into a scratch userdata left on
+// the stack). Errors name option `key` if given, else argument idx.
+MatArg read_mat(lua_State *L, int idx, const char *key = nullptr) {
+  idx = lua_absindex(L, idx);
+  auto fail = [&](const char *msg) {
+    if (key) opt_error(L, key, msg);
+    luaL_argerror(L, idx, msg);
+  };
+  auto num = [&](int tbl, lua_Integer i) {
+    lua_rawgeti(L, tbl, i);
+    int isnum;
+    const double v = lua_tonumberx(L, -1, &isnum);
+    lua_pop(L, 1);
+    if (!isnum || v != v) fail("must hold numbers (no NaN)");
+    return v;
+  };
+  if (lua_type(L, idx) == LUA_TNUMBER) {
+    double *d = scratch(L, 1);
+    d[0] = lua_tonumber(L, idx);
+    if (d[0] != d[0]) fail("NaN value");
+    return {d, 1, 1, false};
+  }
+  if (!lua_istable(L, idx)) fail("matrix, array or number expected");
+  const int r = int(lua_rawlen(L, idx));
+  if (r == 0) fail("empty table");
+  if (lua_rawgeti(L, idx, 1) == LUA_TTABLE) {
+    const int c = int(lua_rawlen(L, -1));
+    lua_pop(L, 1);
+    if (c == 0) fail("empty matrix row");
+    double *d = scratch(L, std::size_t(r) * std::size_t(c));
+    for (int i = 0; i < r; ++i) {
+      if (lua_rawgeti(L, idx, i + 1) != LUA_TTABLE || int(lua_rawlen(L, -1)) != c)
+        fail("matrix rows must be arrays of equal length");
+      const int row = lua_gettop(L);
+      for (int j = 0; j < c; ++j) d[i * c + j] = num(row, j + 1);
+      lua_pop(L, 1);
+    }
+    return {d, r, c, false};
+  }
+  lua_pop(L, 1);
+  double *d = scratch(L, std::size_t(r));
+  for (int i = 0; i < r; ++i) d[i] = num(idx, i + 1);
+  return {d, r, 1, true};
+}
+
+// Option `key` of the table at `tbl`: absent → d == nullptr.
+MatArg opt_mat(lua_State *L, int tbl, const char *key, bool required) {
+  if (lua_getfield(L, tbl, key) == LUA_TNIL) {
+    lua_pop(L, 1);
+    if (required) opt_error(L, key, "is required");
+    return {};
+  }
+  return read_mat(L, -1, key); // leaves the value and its scratch on the stack
+}
+
+// Row-major r x c as a table of rows, or as an array when vec (c == 1).
+void push_mat(lua_State *L, const double *d, int r, int c, bool vec = false) {
+  if (vec) return push_array(L, d, std::size_t(r) * std::size_t(c));
+  lua_createtable(L, r, 0);
+  for (int i = 0; i < r; ++i) {
+    push_array(L, d + std::size_t(i) * std::size_t(c), std::size_t(c));
+    lua_rawseti(L, -2, i + 1);
+  }
+}
+
+Eigen::Map<RMat> out_map(double *d, int r, int c) { return {d, r, c}; }
+
+int check_square(lua_State *L, const MatArg &a, int arg) {
+  if (a.rows != a.cols)
+    luaL_argerror(L, arg, lua_pushfstring(L, "square matrix expected, got %d x %d", a.rows, a.cols));
+  return a.rows;
+}
+
+void check_rows(lua_State *L, const MatArg &a, const MatArg &b, int arg) {
+  if (a.rows != b.rows)
+    luaL_argerror(L, arg, lua_pushfstring(L, "%d rows expected, got %d", a.rows, b.rows));
+}
+
+int l_mul(lua_State *L) {
+  const MatArg a = read_mat(L, 1), b = read_mat(L, 2);
+  if (a.cols != b.rows)
+    return luaL_argerror(L, 2, lua_pushfstring(L, "%d rows expected (A is %d x %d), got %d",
+                                               a.cols, a.rows, a.cols, b.rows));
+  double *out = scratch(L, std::size_t(a.rows) * std::size_t(b.cols));
+  guard(L, [&] { return out_map(out, a.rows, b.cols).noalias() = a.map() * b.map(), 0; });
+  push_mat(L, out, a.rows, b.cols, b.vec);
+  return 1;
+}
+
+int l_transpose(lua_State *L) {
+  const MatArg a = read_mat(L, 1);
+  double *out = scratch(L, std::size_t(a.rows) * std::size_t(a.cols));
+  out_map(out, a.cols, a.rows) = a.map().transpose();
+  push_mat(L, out, a.cols, a.rows);
+  return 1;
+}
+
+int l_solve(lua_State *L) {
+  const MatArg a = read_mat(L, 1), b = read_mat(L, 2);
+  const int n = check_square(L, a, 1);
+  check_rows(L, a, b, 2);
+  double *out = scratch(L, std::size_t(n) * std::size_t(b.cols));
+  bool ok = false;
+  guard(L, [&] {
+    Eigen::FullPivLU<Mat> lu(a.map());
+    if ((ok = lu.isInvertible())) out_map(out, n, b.cols) = lu.solve(Mat(b.map()));
+    return 0;
+  });
+  if (!ok) return lua_pushnil(L), 1;
+  push_mat(L, out, n, b.cols, b.vec);
+  return 1;
+}
+
+int l_inv(lua_State *L) {
+  const MatArg a = read_mat(L, 1);
+  const int n = check_square(L, a, 1);
+  double *out = scratch(L, std::size_t(n) * std::size_t(n));
+  bool ok = false;
+  guard(L, [&] {
+    Eigen::FullPivLU<Mat> lu(a.map());
+    if ((ok = lu.isInvertible())) out_map(out, n, n) = lu.inverse();
+    return 0;
+  });
+  if (!ok) return lua_pushnil(L), 1;
+  push_mat(L, out, n, n);
+  return 1;
+}
+
+int l_det(lua_State *L) {
+  const MatArg a = read_mat(L, 1);
+  check_square(L, a, 1);
+  double det = 0;
+  guard(L, [&] { return det = Eigen::FullPivLU<Mat>(a.map()).determinant(), 0; });
+  lua_pushnumber(L, det);
+  return 1;
+}
+
+int l_lstsq(lua_State *L) {
+  const MatArg a = read_mat(L, 1), b = read_mat(L, 2);
+  check_rows(L, a, b, 2);
+  double *out = scratch(L, std::size_t(a.cols) * std::size_t(b.cols));
+  guard(L, [&] {
+    Eigen::CompleteOrthogonalDecomposition<Mat> cod(a.map());
+    out_map(out, a.cols, b.cols) = cod.solve(Mat(b.map()));
+    return 0;
+  });
+  push_mat(L, out, a.cols, b.cols, b.vec);
+  return 1;
+}
+
+int l_chol(lua_State *L) {
+  const MatArg a = read_mat(L, 1);
+  const int n = check_square(L, a, 1);
+  double *out = scratch(L, std::size_t(n) * std::size_t(n));
+  bool ok = false;
+  guard(L, [&] {
+    Eigen::LLT<Mat> llt(a.map());
+    if ((ok = llt.info() == Eigen::Success)) out_map(out, n, n) = Mat(llt.matrixL());
+    return 0;
+  });
+  if (!ok) return lua_pushnil(L), 1;
+  push_mat(L, out, n, n);
+  return 1;
+}
+
+int l_svd(lua_State *L) {
+  const MatArg a = read_mat(L, 1);
+  const int r = a.rows, c = a.cols, k = std::min(r, c);
+  double *u = scratch(L, std::size_t(r) * std::size_t(k)), *s = scratch(L, std::size_t(k)),
+         *v = scratch(L, std::size_t(c) * std::size_t(k));
+  guard(L, [&] {
+    Eigen::BDCSVD<Mat> svd(a.map(), Eigen::ComputeThinU | Eigen::ComputeThinV);
+    out_map(u, r, k) = svd.matrixU();
+    Eigen::Map<Vec>(s, k) = svd.singularValues();
+    out_map(v, c, k) = svd.matrixV();
+    return 0;
+  });
+  lua_createtable(L, 0, 3);
+  push_mat(L, u, r, k);
+  lua_setfield(L, -2, "u");
+  push_array(L, s, std::size_t(k));
+  lua_setfield(L, -2, "s");
+  push_mat(L, v, c, k);
+  lua_setfield(L, -2, "v");
+  return 1;
+}
+
+// Symmetric input: real values ascending, orthonormal vectors (columns).
+// Otherwise the general solver: values and vectors as real parts, with
+// values_im, vectors_im when any eigenvalue is complex.
+int l_eig(lua_State *L) {
+  const MatArg a = read_mat(L, 1);
+  const int n = check_square(L, a, 1);
+  const std::size_t nn = std::size_t(n) * std::size_t(n);
+  double *vr = scratch(L, std::size_t(n)), *vi = scratch(L, std::size_t(n)),
+         *Vr = scratch(L, nn), *Vi = scratch(L, nn);
+  bool cplx_vals = false;
+  guard(L, [&] {
+    const auto A = a.map();
+    const double scale = std::max(1.0, A.cwiseAbs().maxCoeff());
+    if ((A - A.transpose()).cwiseAbs().maxCoeff() <= 1e-12 * scale) {
+      Eigen::SelfAdjointEigenSolver<Mat> es(A);
+      Eigen::Map<Vec>(vr, n) = es.eigenvalues();
+      out_map(Vr, n, n) = es.eigenvectors();
+    } else {
+      Eigen::EigenSolver<Mat> es(A);
+      Eigen::Map<Vec>(vr, n) = es.eigenvalues().real();
+      Eigen::Map<Vec>(vi, n) = es.eigenvalues().imag();
+      out_map(Vr, n, n) = es.eigenvectors().real();
+      out_map(Vi, n, n) = es.eigenvectors().imag();
+      cplx_vals = Eigen::Map<Vec>(vi, n).cwiseAbs().maxCoeff() > 0;
+    }
+    return 0;
+  });
+  lua_createtable(L, 0, 4);
+  push_array(L, vr, std::size_t(n));
+  lua_setfield(L, -2, "values");
+  push_mat(L, Vr, n, n);
+  lua_setfield(L, -2, "vectors");
+  if (cplx_vals) {
+    push_array(L, vi, std::size_t(n));
+    lua_setfield(L, -2, "values_im");
+    push_mat(L, Vi, n, n);
+    lua_setfield(L, -2, "vectors_im");
+  }
+  return 1;
+}
+
+int l_polyfit(lua_State *L) {
+  const MatArg x = read_mat(L, 1), y = read_mat(L, 2);
+  luaL_argcheck(L, x.vec, 1, "array expected");
+  luaL_argcheck(L, y.vec && y.rows == x.rows, 2, "array of the same length as x expected");
+  const lua_Integer deg = luaL_checkinteger(L, 3);
+  luaL_argcheck(L, deg >= 0 && deg <= 20, 3, "degree must be in 0..20");
+  luaL_argcheck(L, x.rows > deg, 3, "need more points than the degree");
+  double *out = scratch(L, std::size_t(deg + 1));
+  guard(L, [&] {
+    const auto c = polyfit(x.d, y.d, std::size_t(x.rows), int(deg));
+    std::copy(c.begin(), c.end(), out);
+    return 0;
+  });
+  push_array(L, out, std::size_t(deg + 1));
+  return 1;
+}
+
+template <> constexpr const char *kName<AdaptObj<Rls>> = "sig.rls";
+
+int l_rls(lua_State *L) {
+  const std::size_t n = opt_count(L, "n", NAN);
+  const double lambda = opt_num(L, "lambda", 0.99), delta = opt_num(L, "delta", 100);
+  return guard(L, [&] { return new_ud<AdaptObj<Rls>>(L, Rls(n, lambda, delta), n), 1; });
+}
+
+struct KalmanObj {
+  explicit KalmanObj(Kalman kf) : k(std::move(kf)) {}
+  Kalman k;
+  std::vector<double> in, u;
+};
+template <> constexpr const char *kName<KalmanObj> = "sig.kalman";
+
+int l_kalman(lua_State *L) {
+  luaL_checktype(L, 1, LUA_TTABLE);
+  const MatArg F = opt_mat(L, 1, "F", true), H = opt_mat(L, 1, "H", true),
+               Q = opt_mat(L, 1, "Q", true), R = opt_mat(L, 1, "R", true),
+               x0 = opt_mat(L, 1, "x0", false), P0 = opt_mat(L, 1, "P0", false),
+               B = opt_mat(L, 1, "B", false);
+  return guard(L, [&] {
+    Kalman k(F.map(), H.map(), Q.map(), R.map(), x0.d ? x0.v() : Vec(),
+             P0.d ? Mat(P0.map()) : Mat(), B.d ? Mat(B.map()) : Mat());
+    return new_ud<KalmanObj>(L, std::move(k)), 1;
+  });
+}
+
+// A vector result: a number when it has one value.
+void push_vec(lua_State *L, const Vec &v) {
+  if (v.size() == 1) return lua_pushnumber(L, v[0]);
+  push_array(L, v.data(), std::size_t(v.size()));
+}
+
+// Reads `arg` (number or array) into buf, which must get `n` values.
+const double *read_vec(lua_State *L, int arg, std::vector<double> &buf, int n, const char *what) {
+  const Shape s = read_input(L, arg, buf);
+  if (s.kind == Shape::matrix || int(buf.size()) != n)
+    luaL_argerror(L, arg, lua_pushfstring(L, "%d %s expected", n, what));
+  return buf.data();
+}
+
+const double *read_u(lua_State *L, KalmanObj *o, int arg) {
+  if (lua_isnoneornil(L, arg)) return nullptr;
+  if (o->k.p() == 0) luaL_argerror(L, arg, "no control input: the filter has no B");
+  return read_vec(L, arg, o->u, o->k.p(), "control values");
+}
+
+int m_kalman_push(lua_State *L) {
+  KalmanObj *o = self<KalmanObj>(L);
+  const double *z = lua_isnoneornil(L, 2) ? nullptr : read_vec(L, 2, o->in, o->k.m(), "measurements");
+  const double *u = read_u(L, o, 3);
+  guard(L, [&] {
+    o->k.predict(u);
+    if (z) o->k.update(z);
+    return 0;
+  }, 0);
+  push_vec(L, o->k.state());
+  return 1;
+}
+
+int m_kalman_predict(lua_State *L) {
+  KalmanObj *o = self<KalmanObj>(L);
+  const double *u = read_u(L, o, 2);
+  o->k.predict(u);
+  push_vec(L, o->k.state());
+  return 1;
+}
+
+int m_kalman_update(lua_State *L) {
+  KalmanObj *o = self<KalmanObj>(L);
+  const double *z = read_vec(L, 2, o->in, o->k.m(), "measurements");
+  guard(L, [&] { return o->k.update(z), 0; }, 0);
+  push_vec(L, o->k.state());
+  return 1;
+}
+
+int m_kalman_state(lua_State *L) { return push_vec(L, self<KalmanObj>(L)->k.state()), 1; }
+
+int m_kalman_cov(lua_State *L) {
+  const Mat &P = self<KalmanObj>(L)->k.cov();
+  lua_createtable(L, int(P.rows()), 0);
+  for (int i = 0; i < P.rows(); ++i) {
+    lua_createtable(L, int(P.cols()), 0);
+    for (int j = 0; j < P.cols(); ++j) {
+      lua_pushnumber(L, P(i, j));
+      lua_rawseti(L, -2, j + 1);
+    }
+    lua_rawseti(L, -2, i + 1);
+  }
+  return 1;
+}
+
+int m_kalman_innovation(lua_State *L) {
+  const Kalman &k = self<KalmanObj>(L)->k;
+  if (!k.updated()) return lua_pushnil(L), 1;
+  return push_vec(L, k.innovation()), 1;
+}
+
+int m_kalman_nis(lua_State *L) {
+  const Kalman &k = self<KalmanObj>(L)->k;
+  if (!k.updated()) return lua_pushnil(L), 1;
+  return lua_pushnumber(L, k.nis()), 1;
+}
+
+// set{F=, H=, Q=, R=, B=}: replaces model matrices (same sizes).
+int m_kalman_set(lua_State *L) {
+  KalmanObj *o = self<KalmanObj>(L);
+  luaL_checktype(L, 2, LUA_TTABLE);
+  const MatArg F = opt_mat(L, 2, "F", false), H = opt_mat(L, 2, "H", false),
+               Q = opt_mat(L, 2, "Q", false), R = opt_mat(L, 2, "R", false),
+               B = opt_mat(L, 2, "B", false);
+  guard(L, [&] {
+    if (F.d) o->k.set_F(F.map());
+    if (H.d) o->k.set_H(H.map());
+    if (Q.d) o->k.set_Q(Q.map());
+    if (R.d) o->k.set_R(R.map());
+    if (B.d) o->k.set_B(B.map());
+    return 0;
+  }, 0);
+  return 0;
+}
+
+int m_kalman_reset(lua_State *L) { return self<KalmanObj>(L)->k.reset(), 0; }
+#endif // SIGLUA_HAS_EIGEN
+
 } // namespace
 
 extern "C" int luaopen_siglua(lua_State *L) {
@@ -1453,6 +1924,27 @@ extern "C" int luaopen_siglua(lua_State *L) {
                            {"inst", m_grid_inst},
                            {nullptr, nullptr}};
   def_obj<GridObj>(L, grid);
+  const luaL_Reg lms[] = {{"push", m_adapt_push<Lms>},       {"weights", m_adapt_weights<Lms>},
+                          {"error", m_adapt_error<Lms>},     {"reset", m_adapt_reset<Lms>},
+                          {nullptr, nullptr}};
+  def_obj<AdaptObj<Lms>>(L, lms);
+#ifdef SIGLUA_HAS_EIGEN
+  const luaL_Reg rls[] = {{"push", m_adapt_push<Rls>},       {"weights", m_adapt_weights<Rls>},
+                          {"error", m_adapt_error<Rls>},     {"reset", m_adapt_reset<Rls>},
+                          {nullptr, nullptr}};
+  def_obj<AdaptObj<Rls>>(L, rls);
+  const luaL_Reg kalman[] = {{"push", m_kalman_push},
+                             {"predict", m_kalman_predict},
+                             {"update", m_kalman_update},
+                             {"state", m_kalman_state},
+                             {"cov", m_kalman_cov},
+                             {"innovation", m_kalman_innovation},
+                             {"nis", m_kalman_nis},
+                             {"set", m_kalman_set},
+                             {"reset", m_kalman_reset},
+                             {nullptr, nullptr}};
+  def_obj<KalmanObj>(L, kalman);
+#endif
 
   static const luaL_Reg funcs[] = {
       {"stats", l_stats},
@@ -1501,8 +1993,19 @@ extern "C" int luaopen_siglua(lua_State *L) {
       {"pq", l_pq},
       {"pll", l_pll},
       {"grid", l_grid},
+      {"lms", l_lms},
+      {"polyval", l_polyval},
       {nullptr, nullptr}};
   luaL_newlib(L, funcs);
+#ifdef SIGLUA_HAS_EIGEN
+  static const luaL_Reg linalg[] = {
+      {"mul", l_mul},     {"transpose", l_transpose}, {"solve", l_solve},
+      {"inv", l_inv},     {"det", l_det},             {"lstsq", l_lstsq},
+      {"chol", l_chol},   {"svd", l_svd},             {"eig", l_eig},
+      {"polyfit", l_polyfit}, {"rls", l_rls},         {"kalman", l_kalman},
+      {nullptr, nullptr}};
+  luaL_setfuncs(L, linalg, 0);
+#endif
   lua_pushliteral(L, "0.1.0");
   lua_setfield(L, -2, "version");
   return 1;

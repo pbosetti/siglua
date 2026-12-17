@@ -4,6 +4,9 @@
 
 #include "siglua/events.hpp"
 #include "siglua/filters.hpp"
+#ifdef SIGLUA_HAS_EIGEN
+#include "siglua/linalg.hpp"
+#endif
 #include "siglua/ring.hpp"
 #include "siglua/spectral.hpp"
 #include "siglua/stats.hpp"
@@ -958,3 +961,133 @@ TEST_CASE("Grid harmonic magnitudes are flat up to order 39 at a low sample rate
     CHECK(std::abs(r.vh[0][h] - 0.01 * A / std::sqrt(2.0)) < 0.01 * 0.01 * A / std::sqrt(2.0));
   }
 }
+
+TEST_CASE("Lms converges to FIR taps; constructor errors") {
+  const double h[3] = {0.5, -0.3, 0.2};
+  std::mt19937 g(5);
+  std::normal_distribution<double> nd;
+  Lms f(3, 0.5, true);
+  double phi[3] = {0, 0, 0};
+  for (int k = 0; k < 3000; ++k) {
+    phi[2] = phi[1], phi[1] = phi[0], phi[0] = nd(g);
+    f.push(phi, h[0] * phi[0] + h[1] * phi[1] + h[2] * phi[2]);
+  }
+  for (int i = 0; i < 3; ++i) CHECK(std::abs(f.weights()[i] - h[i]) < 1e-3);
+  CHECK_THROWS_AS(Lms(3, 2.0, true), std::invalid_argument);
+  CHECK_THROWS_AS(Lms(0), std::invalid_argument);
+}
+
+#ifdef SIGLUA_HAS_EIGEN
+namespace {
+Mat M(std::initializer_list<std::initializer_list<double>> r) {
+  Mat m(r.size(), r.begin()->size());
+  int i = 0;
+  for (auto &row : r) { int j = 0; for (double v : row) m(i, j++) = v; ++i; }
+  return m;
+}
+} // namespace
+
+TEST_CASE("Kalman scalar random walk reaches steady-state variance") {
+  const double q = 0.3, r = 0.7;
+  Kalman k(M({{1}}), M({{1}}), M({{q}}), M({{r}}));
+  for (int i = 0; i < 500; ++i) { k.predict(); const double z = 0.1; k.update(&z); }
+  const double Pm = (q + std::sqrt(q * q + 4 * q * r)) / 2;
+  CHECK(std::abs(k.cov()(0, 0) - Pm * r / (Pm + r)) < 1e-9);
+}
+
+TEST_CASE("Kalman Q=0 constant estimation") {
+  const double p0 = 4, r = 2;
+  Kalman k(M({{1}}), M({{1}}), M({{0}}), M({{r}}), Vec::Zero(1), M({{p0}}));
+  const int N = 20;
+  double sum = 0;
+  for (int i = 0; i < N; ++i) {
+    const double z = 1.0 + 0.1 * i;
+    sum += z;
+    k.predict();
+    k.update(&z);
+  }
+  const double P = 1 / (1 / p0 + N / r);
+  CHECK(std::abs(k.cov()(0, 0) - P) < 1e-12);
+  CHECK(std::abs(k.state()[0] - P * sum / r) < 1e-12); // prior mean 0: weighted mean
+}
+
+TEST_CASE("Kalman constant velocity: consistent estimate and NIS") {
+  const double dt = 0.1, q = 0.05, r = 0.5;
+  Mat F = Mat::Identity(4, 4);
+  F(0, 2) = F(1, 3) = dt;
+  Mat H = Mat::Zero(2, 4);
+  H(0, 0) = H(1, 1) = 1;
+  Mat Q = q * Mat::Identity(4, 4), R = r * Mat::Identity(2, 2);
+  Kalman k(F, H, Q, R);
+  std::mt19937 g(11);
+  std::normal_distribution<double> nd;
+  Vec x = Vec::Zero(4);
+  x[2] = 1.0, x[3] = -0.5;
+  double nis = 0;
+  const int N = 4000;
+  for (int i = 0; i < N; ++i) {
+    Vec w(4);
+    for (int j = 0; j < 4; ++j) w[j] = std::sqrt(q) * nd(g);
+    x = F * x + w;
+    double z[2] = {x[0] + std::sqrt(r) * nd(g), x[1] + std::sqrt(r) * nd(g)};
+    k.predict();
+    k.update(z);
+    nis += k.nis();
+  }
+  CHECK(std::abs(k.state()[2] - x[2]) < 3 * std::sqrt(k.cov()(2, 2)));
+  CHECK(std::abs(k.state()[3] - x[3]) < 3 * std::sqrt(k.cov()(3, 3)));
+  CHECK(std::abs(nis / N - 2) < 0.4);
+}
+
+TEST_CASE("Kalman control input") {
+  Kalman k(M({{1}}), M({{1}}), M({{1e-12}}), M({{1}}), Vec::Zero(1), M({{1}}), M({{1}}));
+  const double u = 1;
+  for (int i = 1; i <= 5; ++i) { k.predict(&u); CHECK(std::abs(k.state()[0] - i) < 1e-9); }
+}
+
+TEST_CASE("Kalman errors") {
+  CHECK_THROWS_AS(Kalman(Mat::Identity(2, 3), Mat::Identity(1, 2), Mat::Identity(2, 2), M({{1}})), std::invalid_argument);
+  CHECK_THROWS_AS(Kalman(Mat::Identity(2, 2), Mat::Identity(1, 3), Mat::Identity(2, 2), M({{1}})), std::invalid_argument);
+  CHECK_THROWS_AS(Kalman(Mat::Identity(2, 2), Mat::Identity(1, 2), Mat::Identity(3, 3), M({{1}})), std::invalid_argument);
+  CHECK_THROWS_AS(Kalman(Mat::Identity(2, 2), Mat::Identity(1, 2), Mat::Identity(2, 2), Mat::Identity(2, 2)), std::invalid_argument);
+  Kalman k(M({{1}}), M({{1}}), M({{0}}), M({{0}}), Vec::Zero(1), M({{0}}));
+  const double z = 1;
+  k.predict();
+  CHECK_THROWS_AS(k.update(&z), std::runtime_error);
+}
+
+TEST_CASE("Rls identifies FIR exactly and tracks changes") {
+  std::mt19937 g(3);
+  std::normal_distribution<double> nd;
+  auto run = [&](double lambda, const double *h1, const double *h2, int n1, int n2, Rls &f) {
+    double phi[3] = {0, 0, 0};
+    for (int k = 0; k < n1 + n2; ++k) {
+      const double *h = k < n1 ? h1 : h2;
+      phi[2] = phi[1], phi[1] = phi[0], phi[0] = nd(g);
+      f.push(phi, h[0] * phi[0] + h[1] * phi[1] + h[2] * phi[2]);
+    }
+    (void)lambda;
+  };
+  const double a[3] = {0.5, -0.3, 0.2}, b[3] = {-0.2, 0.4, 0.1};
+  Rls f1(3, 1.0, 1e8);
+  run(1.0, a, a, 200, 0, f1);
+  for (int i = 0; i < 3; ++i) CHECK(std::abs(f1.weights()[i] - a[i]) < 1e-6);
+  Rls f2(3, 0.95, 1e8);
+  run(0.95, a, b, 200, 300, f2);
+  for (int i = 0; i < 3; ++i) CHECK(std::abs(f2.weights()[i] - b[i]) < 1e-6);
+}
+
+TEST_CASE("polyfit recovers a cubic; errors") {
+  std::vector<double> x, y;
+  for (int i = 0; i < 20; ++i) {
+    const double t = -2 + 0.2 * i;
+    x.push_back(t);
+    y.push_back(1 - 2 * t + 0.5 * t * t + 0.25 * t * t * t);
+  }
+  const auto c = polyfit(x.data(), y.data(), x.size(), 3);
+  const double e[4] = {1, -2, 0.5, 0.25};
+  for (int i = 0; i < 4; ++i) CHECK(std::abs(c[i] - e[i]) < 1e-9);
+  CHECK_THROWS_AS(polyfit(x.data(), y.data(), 3, 3), std::invalid_argument);
+  CHECK_THROWS_AS(polyfit(x.data(), y.data(), 3, -1), std::invalid_argument);
+}
+#endif
