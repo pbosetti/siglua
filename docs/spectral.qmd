@@ -16,7 +16,7 @@ Which one to use:
 |---|---|
 | [`sig.fft`](#sig-fft), [`sig.ifft`](#sig-fft) | Complex DFT of any length and its inverse |
 | [`sig.amp`](#sig-amp) | Single-sided amplitude spectrum of an array |
-| [`sig.window`](#sig-window) | Window arrays (rect, hann, hamming, blackman, flattop) |
+| [`sig.window`](#sig-window) | Window arrays (rect, hann, hamming, blackman, flattop, kaiser) |
 | [`sig.stft`](#sig-stft) | Streaming spectrogram frames |
 | [`sig.welch`](#sig-welch) | Streaming power spectral density, averaged |
 | [`sig.goertzel`](#sig-goertzel) | Amplitude and phase of one frequency per block |
@@ -50,9 +50,9 @@ Notes:
 - Each call builds a plan (twiddles, and for non-powers of two the chirp) and allocates; for repeated spectra of a stream prefer `sig.stft`, which builds the plan once.
 - Empty arrays and mismatched `re`/`im` lengths raise an error. Non-power-of-two lengths are a little slower (roughly 2x, see Performance) and slightly less exact than radix-2, but round-trip error stays at rounding level.
 
-## `sig.amp(v [, fs [, window]])` {#sig-amp}
+## `sig.amp(v [, fs [, window [, beta]]])` {#sig-amp}
 
-Single-sided amplitude spectrum of the array `v` (at least 2 samples). `fs` defaults to 1 and must be positive; `window` is one of the [window](#sig-window) names and defaults to `"rect"`. Returns a record `{f = {...}, amp = {...}}` with $\lfloor n/2\rfloor+1$ bins.
+Single-sided amplitude spectrum of the array `v` (at least 2 samples). `fs` defaults to 1 and must be positive; `window` is one of the [window](#sig-window) names and defaults to `"rect"`; `beta` is the Kaiser shape (default 8.6). Returns a record `{f = {...}, amp = {...}}` with $\lfloor n/2\rfloor+1$ bins.
 
 The scaling is chosen so that **a sine of amplitude $A$ reads $A$** at its bin. With window $w$, the value is the window's coherent gain compensated magnitude:
 
@@ -77,9 +77,9 @@ Notes:
 - A tone that does not fall exactly on a bin is smeared over neighbouring bins and its peak reads low (up to 36% low with the rectangular window, see [windows](#sig-window)). Choose the window for the job.
 - The mean is not removed. Subtract it first if a large DC offset leaks into low bins (with a window, DC spreads to the first bins).
 
-## `sig.window(kind, n [, symmetric])` {#sig-window}
+## `sig.window(kind, n [, symmetric [, beta]])` {#sig-window}
 
-Returns an array of `n` window coefficients (`n >= 1`). `kind` is one of `"rect"`, `"hann"`, `"hamming"`, `"blackman"`, `"flattop"` (any other string is an error).
+Returns an array of `n` window coefficients (`n >= 1`). `kind` is one of `"rect"`, `"hann"`, `"hamming"`, `"blackman"`, `"flattop"`, `"kaiser"` (any other string is an error).
 
 | Kind | Coherent gain | Main-lobe width (bins) | Highest side lobe | Use |
 |---|---|---|---|---|
@@ -88,6 +88,9 @@ Returns an array of `n` window coefficients (`n >= 1`). `kind` is one of `"rect"
 | `hamming` | 0.54 | 4 | $-43$ dB | close tones, narrow side-lobes next to the main lobe |
 | `blackman` | 0.42 | 6 | $-58$ dB | high dynamic range |
 | `flattop` | 0.216 | 10 | $-93$ dB | accurate amplitude of isolated tones |
+| `kaiser` | 0.42 ($\beta=8.6$) | 6 ($\beta=8.6$) | $-62$ dB ($\beta=8.6$) | tunable: pick $\beta$ for the side lobe level you need |
+
+The Kaiser window is $w_i = I_0\!\left(\beta\sqrt{1-r_i^2}\right)/I_0(\beta)$ with $r_i = 2i/N - 1$ ($N = n$ periodic, $n-1$ symmetric) and $I_0$ the modified Bessel function of order 0. The fourth argument `beta` (default 8.6, must be $\ge 0$; ignored by the other kinds) trades main-lobe width for side-lobe level: $\beta = 0$ is `rect`, $\beta \approx 5$ is close to `hamming`, $\beta \approx 8.6$ to `blackman`, $\beta \approx 14$ gives side lobes below $-100$ dB. `stft`, `welch`, `fir` and `fir_design` take it as the `beta` option.
 
 The optional third argument selects the flavour:
 
@@ -103,7 +106,7 @@ Plot.plot({
   height: 260, grid: true, color: {legend: true},
   x: {label: "sample"}, y: {label: "w"},
   marks: [
-    Plot.line(windows.flatMap(d => ["rect", "hann", "hamming", "blackman", "flattop"].map(k => ({i: d.i, window: k, v: d[k]}))),
+    Plot.line(windows.flatMap(d => ["rect", "hann", "hamming", "blackman", "flattop", "kaiser"].map(k => ({i: d.i, window: k, v: d[k]}))),
               {x: "i", y: "v", stroke: "window"})
   ]
 })
@@ -128,6 +131,7 @@ Streaming short-time Fourier transform: a spectrogram. Samples go into a ring bu
 | `n` | required | Frame length in samples (>= 2, any length) |
 | `hop` | `n` | Samples between frames; `hop < n` overlaps frames |
 | `window` | `"hann"` | One of the [window](#sig-window) names (periodic form) |
+| `beta` | 8.6 | Kaiser shape, `window = "kaiser"` only |
 | `fs` | 1 | Sample rate in Hz, sets the `f` axis |
 | `db` | `false` | Report `20*log10(amp)` instead of linear amplitude |
 
@@ -162,6 +166,7 @@ with $c_k = 2$ except at DC and Nyquist (as for `amp`). Integrating the PSD reco
 | `n` | required | Segment length in samples |
 | `overlap` | `n // 2` | Samples shared between consecutive segments (integer, `0..n-1`); hop is `n - overlap` |
 | `window` | `"hann"` | Window name |
+| `beta` | 8.6 | Kaiser shape, `window = "kaiser"` only |
 | `fs` | 1 | Sample rate in Hz |
 | `alpha` | `nil` | `nil`: cumulative mean of all segments so far. Number in $(0, 1]$: exponential forgetting $P \leftarrow P + \alpha(P_\text{new}-P)$ |
 | `db` | `false` | Report `10*log10(psd)` |

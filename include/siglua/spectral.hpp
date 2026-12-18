@@ -11,11 +11,13 @@ namespace siglua {
 
 using cplx = std::complex<double>;
 
-enum class Window { rect, hann, hamming, blackman, flattop };
+enum class Window { rect, hann, hamming, blackman, flattop, kaiser };
 
 /// Window of `n` points: periodic (DFT-even, for spectra) or symmetric (for
-/// FIR design).
-std::vector<double> window(Window kind, std::size_t n, bool periodic = true);
+/// FIR design). `beta` is the Kaiser shape (0: rect, larger: wider main lobe,
+/// lower side lobes); other kinds ignore it.
+std::vector<double> window(Window kind, std::size_t n, bool periodic = true,
+                           double beta = 8.6);
 
 /// FFT plan for length n: radix-2 for powers of two, Bluestein otherwise.
 /// Holds its own scratch, so one plan must not run on two threads at once.
@@ -40,7 +42,7 @@ private:
 class Spectrum {
 public:
   Spectrum(std::size_t n, std::size_t hop, Window w, double fs, bool psd,
-           double alpha = NAN);
+           double alpha = NAN, double beta = 8.6);
   /// True when this sample completed a frame and value() was updated.
   bool push(double x);
   std::size_t bins() const { return _val.size(); }

@@ -89,8 +89,8 @@ In a stock Lua 5.4: `local sig = require "siglua"` (put `siglua.so` on `package.
 |---|---|
 | `sig.fft(re [, im])` | re, im (two arrays), unscaled DFT, any length |
 | `sig.ifft(re, im)` | re, im, scaled by 1/n |
-| `sig.amp(v [, fs=1 [, window="rect"]])` | `{f={...}, amp={...}}`, n//2+1 bins; a sine of amplitude A reads A at its bin |
-| `sig.window(kind, n [, symmetric=false])` | array; kinds `"rect"`, `"hann"`, `"hamming"`, `"blackman"`, `"flattop"` |
+| `sig.amp(v [, fs=1 [, window="rect" [, beta=8.6]]])` | `{f={...}, amp={...}}`, n//2+1 bins; a sine of amplitude A reads A at its bin |
+| `sig.window(kind, n [, symmetric=false [, beta=8.6]])` | array; kinds `"rect"`, `"hann"`, `"hamming"`, `"blackman"`, `"flattop"`, `"kaiser"` (shape `beta`; `fir`, `fir_design`, `stft`, `welch` take a `beta=` option) |
 | `sig.stft{n=, hop=n, window="hann", fs=1, db=false}` | push returns nil, or when a frame completes `{f, amp}` (amp: array for number input, else array of arrays, one per channel, row-major). `get()` returns the last table or nil. `db`: 20*log10 |
 | `sig.welch{n=, overlap=n//2, window="hann", fs=1, alpha=nil, db=false}` | push returns nil or `{f, psd}` (one-sided PSD, units^2/Hz, averaged over segments; cumulative, or exponential with alpha). `get()`. `db`: 10*log10 |
 | `sig.goertzel{f=, n=, fs=}` | push returns the amplitude of the last completed block of n samples (NaN before the first); getters amp, phase (cosine phase at block start) |

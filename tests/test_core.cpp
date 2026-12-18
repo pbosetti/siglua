@@ -329,6 +329,13 @@ TEST_CASE("window") {
   for (double w : window(Window::rect, 16)) CHECK(w == 1.0);
   const auto ft = window(Window::flattop, 11, false);
   for (std::size_t i = 0; i < 11; ++i) CHECK(ft[i] == doctest::Approx(ft[10 - i]).epsilon(1e-12));
+  const auto ks = window(Window::kaiser, 9, false, 5.0), kp = window(Window::kaiser, 8, true, 5.0);
+  CHECK(ks[0] == doctest::Approx(1 / 27.239871823604442).epsilon(1e-12)); // 1/I0(5)
+  CHECK(ks[4] == doctest::Approx(1.0));
+  for (std::size_t i = 0; i < 9; ++i) CHECK(ks[i] == doctest::Approx(ks[8 - i]).epsilon(1e-12));
+  for (std::size_t i = 0; i < 8; ++i) CHECK(kp[i] == doctest::Approx(ks[i]).epsilon(1e-12)); // periodic n = symmetric n+1, truncated
+  for (double w : window(Window::kaiser, 8, true, 0.0)) CHECK(w == doctest::Approx(1.0));
+  CHECK_THROWS_AS(window(Window::kaiser, 8, true, -1.0), std::invalid_argument);
 }
 
 TEST_CASE("Fft") {

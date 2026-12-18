@@ -71,6 +71,8 @@ local sum = 0
 for i = 1, #d do sum = sum + d[i]; near(d[i], d[#d + 1 - i], 1e-12, "symmetric") end
 near(sum, 1, 1e-6, "unit DC gain")
 arr(sig.fir{type = "lp", n = 11, fc = 10, fs = 100, window = "hamming"}:taps(), d, 1e-12)
+local k0 = sig.fir_design{type = "lp", n = 11, fc = 10, fs = 100, window = "kaiser", beta = 0}
+arr(k0, sig.fir_design{type = "lp", n = 11, fc = 10, fs = 100, window = "rect"}, 1e-12, "kaiser beta 0 is rect")
 local hd = sig.fir_design{type = "hp", n = 11, fc = 10, fs = 100}
 local hs = 0
 for i = 1, #hd do hs = hs + hd[i] end

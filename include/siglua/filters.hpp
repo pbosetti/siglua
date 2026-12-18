@@ -78,7 +78,8 @@ private:
 /// Windowed-sinc FIR design, `n` taps (odd for highpass and bandstop), unit
 /// gain in the pass band (DC, Nyquist or band centre). Window is symmetric.
 std::vector<double> fir_design(Band band, std::size_t n, double f1, double fs,
-                               double f2 = 0, Window w = Window::hamming);
+                               double f2 = 0, Window w = Window::hamming,
+                               double beta = 8.6);
 
 /// Savitzky-Golay FIR taps (taps[0] for the newest sample) for a window of `n`
 /// samples, polynomial `order`, derivative `deriv` (0 = smoothing), sample

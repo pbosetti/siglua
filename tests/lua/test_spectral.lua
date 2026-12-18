@@ -56,7 +56,7 @@ sp = sig.amp({1, 1, 1, 1}, 4)
 near(sp.amp[1], 1, 1e-9, "DC amplitude")
 
 -- windows
-for _, kind in ipairs{"rect", "hann", "hamming", "blackman", "flattop"} do
+for _, kind in ipairs{"rect", "hann", "hamming", "blackman", "flattop", "kaiser"} do
   local w = sig.window(kind, 16)
   assert(#w == 16, kind)
   for i = 1, 16 do assert(type(w[i]) == "number" and w[i] == w[i]) end
@@ -67,6 +67,10 @@ for i = 1, 8 do near(hn[i], 0.5 - 0.5 * math.cos(2 * pi * (i - 1) / 8), 1e-12, "
 local hs = sig.window("hann", 8, true)
 near(hs[1], 0, 1e-12); near(hs[8], 0, 1e-12, "symmetric hann ends at 0")
 near(sig.window("hamming", 8)[1], 0.08, 1e-12)
+near(sig.window("kaiser", 9, true, 5)[1], 1 / 27.239871823604442, 1e-12, "kaiser end is 1/I0(beta)")
+near(sig.window("kaiser", 8, false, 0)[3], 1, 1e-12, "kaiser beta 0 is rect")
+assert(not pcall(sig.window, "kaiser", 8, false, -1), "kaiser negative beta rejected")
+near(sig.amp(x, fs, "kaiser", 14).amp[k + 1], 3, 0.6, "kaiser amp roughly preserved")
 
 -- stft
 local st = sig.stft{n = 8, hop = 4, window = "rect", fs = 8}

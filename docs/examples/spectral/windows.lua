@@ -1,5 +1,5 @@
 local n = 32
-for _, k in ipairs({"rect", "hann", "hamming", "blackman", "flattop"}) do
+for _, k in ipairs({"rect", "hann", "hamming", "blackman", "flattop", "kaiser"}) do
   local w = sig.window(k, n)
   local sum = 0
   for i = 1, n do sum = sum + w[i] end
@@ -10,7 +10,7 @@ local p, s = sig.window("hann", 8), sig.window("hann", 8, true)
 print("periodic", p)
 print("symmetric", s)
 local cols, order = {i = {}}, {"i"} -- @hide
-for _, k in ipairs({"rect", "hann", "hamming", "blackman", "flattop"}) do -- @hide
+for _, k in ipairs({"rect", "hann", "hamming", "blackman", "flattop", "kaiser"}) do -- @hide
   local w = sig.window(k, 64); cols[k] = w; order[#order + 1] = k -- @hide
 end -- @hide
 for i = 1, 64 do cols.i[i] = i - 1 end -- @hide

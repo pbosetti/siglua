@@ -199,7 +199,7 @@ double Fir::push(double x, double) {
 }
 
 std::vector<double> fir_design(Band band, std::size_t n, double f1, double fs,
-                               double f2, Window win) {
+                               double f2, Window win, double beta) {
   if (n < 1)
     throw std::invalid_argument("fir_design: n must be >= 1");
   if (!(fs > 0) || !(f1 > 0 && f1 < fs / 2))
@@ -210,7 +210,7 @@ std::vector<double> fir_design(Band band, std::size_t n, double f1, double fs,
   if ((band == Band::highpass || band == Band::bandstop) && n % 2 == 0)
     throw std::invalid_argument("fir_design: highpass and bandstop need odd n");
 
-  const auto w = window(win, n, false);
+  const auto w = window(win, n, false, beta);
   const double mid = double(n - 1) / 2;
   const auto lp = [&](double fc) {
     std::vector<double> h(n);

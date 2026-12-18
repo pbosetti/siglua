@@ -248,8 +248,9 @@ double opt_period(lua_State *L) {
   return 1 / fs;
 }
 
-const char *const kWindows[] = {"rect",     "hann",    "hamming",
-                                "blackman", "flattop", nullptr};
+const char *const kWindows[] = {"rect",    "hann",   "hamming", "blackman",
+                                "flattop", "kaiser", nullptr};
+constexpr double kKaiserBeta = 8.6;
 const char *const kBands[] = {"lp",      "hp",       "bp",       "bs",
                               "lowpass", "highpass", "bandpass", "bandstop",
                               nullptr};
@@ -610,7 +611,7 @@ int m_iir_response(lua_State *L) {
 struct FirSpec {
   Band band;
   std::size_t n;
-  double f1, f2, fs;
+  double f1, f2, fs, beta;
   Window w;
 };
 FirSpec fir_spec(lua_State *L) {
@@ -619,6 +620,7 @@ FirSpec fir_spec(lua_State *L) {
   s.n = opt_count(L, "n", NAN);
   s.fs = req_num(L, "fs");
   s.w = opt_window(L, Window::hamming);
+  s.beta = opt_num(L, "beta", kKaiserBeta);
   return s;
 }
 
@@ -639,7 +641,7 @@ int l_fir(lua_State *L) {
   }
   const FirSpec s = fir_spec(L);
   return guard(L, [&] {
-    new_ud<Obj<Fir>>(L, Fir(fir_design(s.band, s.n, s.f1, s.fs, s.f2, s.w)));
+    new_ud<Obj<Fir>>(L, Fir(fir_design(s.band, s.n, s.f1, s.fs, s.f2, s.w, s.beta)));
     return 1;
   });
 }
@@ -647,7 +649,7 @@ int l_fir(lua_State *L) {
 int l_fir_design(lua_State *L) {
   const FirSpec s = fir_spec(L);
   return guard(L, [&] {
-    const auto h = fir_design(s.band, s.n, s.f1, s.fs, s.f2, s.w);
+    const auto h = fir_design(s.band, s.n, s.f1, s.fs, s.f2, s.w, s.beta);
     push_array(L, h.data(), h.size());
     return 1;
   });
@@ -702,10 +704,11 @@ template <bool Psd> int l_spectrum(lua_State *L) {
     hop = opt_count(L, "hop", double(n));
   }
   const Window w = opt_window(L, Window::hann);
+  const double beta = opt_num(L, "beta", kKaiserBeta);
   const double fs = 1 / opt_period(L), alpha = Psd ? opt_num(L, "alpha", NAN) : NAN;
   const bool db = opt_bool(L, "db", false);
   return guard(L, [&] {
-    SpecObj *o = new_ud<SpecObj>(L, Spectrum(n, hop, w, fs, Psd, alpha));
+    SpecObj *o = new_ud<SpecObj>(L, Spectrum(n, hop, w, fs, Psd, alpha, beta));
     o->psd = Psd;
     o->db = db;
     return 1;
@@ -887,15 +890,16 @@ template <bool Inverse> int l_fft(lua_State *L) {
   });
 }
 
-// sig.amp(v [, fs [, window]]) -> {f, amp}
+// sig.amp(v [, fs [, window [, beta]]]) -> {f, amp}
 int l_amp(lua_State *L) {
   const std::size_t n = check_numbers(L, 1);
   const double fs = luaL_optnumber(L, 2, 1);
   const int w = luaL_checkoption(L, 3, "rect", kWindows);
+  const double beta = luaL_optnumber(L, 4, kKaiserBeta);
   luaL_argcheck(L, n >= 2, 1, "need at least 2 samples");
   luaL_argcheck(L, fs > 0, 2, "must be positive");
   return guard(L, [&] {
-    Spectrum s(n, n, Window(w), fs, false);
+    Spectrum s(n, n, Window(w), fs, false, NAN, beta);
     for (std::size_t i = 0; i < n; ++i)
       s.push(num_at(L, 1, i));
     lua_createtable(L, 0, 2);
@@ -911,14 +915,15 @@ int l_amp(lua_State *L) {
   });
 }
 
-// sig.window(kind, n [, symmetric])
+// sig.window(kind, n [, symmetric [, beta]])
 int l_window(lua_State *L) {
   const int w = luaL_checkoption(L, 1, nullptr, kWindows);
   const lua_Integer n = luaL_checkinteger(L, 2);
   luaL_argcheck(L, n >= 1 && n <= 100000000, 2, "must be a positive integer");
   const bool sym = lua_toboolean(L, 3);
+  const double beta = luaL_optnumber(L, 4, kKaiserBeta);
   return guard(L, [&] {
-    const auto v = window(Window(w), std::size_t(n), !sym);
+    const auto v = window(Window(w), std::size_t(n), !sym, beta);
     push_array(L, v.data(), v.size());
     return 1;
   });

@@ -14,11 +14,26 @@ static inline cplx mul(cplx a, cplx b) {
           a.real() * b.imag() + a.imag() * b.real()};
 }
 
-std::vector<double> window(Window kind, std::size_t n, bool periodic) {
+// Modified Bessel function of the first kind, order 0 (power series).
+static double bessel_i0(double x) {
+  double sum = 1, term = 1;
+  for (int k = 1; term > 1e-17 * sum; ++k) {
+    const double r = x / (2 * k);
+    term *= r * r;
+    sum += term;
+  }
+  return sum;
+}
+
+std::vector<double> window(Window kind, std::size_t n, bool periodic,
+                           double beta) {
+  if (kind == Window::kaiser && !(beta >= 0))
+    throw std::invalid_argument("window: kaiser beta must be >= 0");
   std::vector<double> w(n, 1.0);
   if (n < 2 || kind == Window::rect)
     return w;
   const double N = double(periodic ? n : n - 1);
+  const double i0b = kind == Window::kaiser ? bessel_i0(beta) : 1;
   for (std::size_t i = 0; i < n; ++i) {
     const double x = 2 * pi * double(i) / N;
     switch (kind) {
@@ -32,6 +47,11 @@ std::vector<double> window(Window kind, std::size_t n, bool periodic) {
              0.277263158 * std::cos(2 * x) - 0.083578947 * std::cos(3 * x) +
              0.006947368 * std::cos(4 * x);
       break;
+    case Window::kaiser: {
+      const double r = 2 * double(i) / N - 1;
+      w[i] = bessel_i0(beta * std::sqrt(std::max(0.0, 1 - r * r))) / i0b;
+      break;
+    }
     case Window::rect: break;
     }
   }
@@ -110,7 +130,7 @@ void Fft::operator()(cplx *a, bool inverse) {
 
 // Spectrum -------------------------------------------------------------------
 Spectrum::Spectrum(std::size_t n, std::size_t hop, Window w, double fs,
-                   bool psd, double alpha)
+                   bool psd, double alpha, double beta)
     : _n(n), _hop(hop), _fs(fs), _alpha(alpha), _psd(psd), _fft(n ? n : 1) {
   if (n < 2)
     throw std::invalid_argument("spectrum: n must be >= 2");
@@ -120,7 +140,7 @@ Spectrum::Spectrum(std::size_t n, std::size_t hop, Window w, double fs,
     throw std::invalid_argument("spectrum: fs must be positive");
   if (!std::isnan(alpha) && !(alpha > 0 && alpha <= 1))
     throw std::invalid_argument("spectrum: alpha must be in (0, 1]");
-  _w = window(w, n, true);
+  _w = window(w, n, true, beta);
   _sw = _sw2 = 0;
   for (double v : _w)
     _sw += v, _sw2 += v * v;

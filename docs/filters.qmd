@@ -202,7 +202,8 @@ same design options and returns only the array of taps.
 | `n` | required | Number of taps; must be odd for `"hp"` and `"bs"` |
 | `fc` | required | Cutoff in Hz, or `{f1, f2}` for bp and bs; `0 < fc < fs/2` |
 | `fs` | required | Sample rate in Hz |
-| `window` | `"hamming"` | `"rect"`, `"hann"`, `"hamming"`, `"blackman"`, `"flattop"` |
+| `window` | `"hamming"` | `"rect"`, `"hann"`, `"hamming"`, `"blackman"`, `"flattop"`, `"kaiser"` |
+| `beta` | 8.6 | Kaiser shape parameter (`window = "kaiser"` only), see [windows](spectral.qmd#sig-window) |
 
 | Method | Returns |
 |---|---|
