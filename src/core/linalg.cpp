@@ -107,7 +107,13 @@ double Rls::push(const double *phi, double y) {
   const double den = _lambda + f.dot(_Pphi);
   _w += (_e / den) * _Pphi;
   _P.noalias() -= (1 / den) * _Pphi * _Pphi.transpose();
-  _P /= _lambda;
+  // Rounding (e.g. fused multiply-adds) leaves P slightly asymmetric, and
+  // the antisymmetric part grows by 1/lambda per step: re-symmetrise in place.
+  const double s = 0.5 / _lambda;
+  for (Eigen::Index j = 0; j < _P.cols(); ++j) {
+    _P(j, j) /= _lambda;
+    for (Eigen::Index i = 0; i < j; ++i) _P(i, j) = _P(j, i) = s * (_P(i, j) + _P(j, i));
+  }
   return yh;
 }
 

@@ -1097,4 +1097,20 @@ TEST_CASE("polyfit recovers a cubic; errors") {
   CHECK_THROWS_AS(polyfit(x.data(), y.data(), 3, 3), std::invalid_argument);
   CHECK_THROWS_AS(polyfit(x.data(), y.data(), 3, -1), std::invalid_argument);
 }
+TEST_CASE("Rls keeps P symmetric and bounded with forgetting") {
+  // Rounding asymmetry in P grows by 1/lambda per step unless removed.
+  std::mt19937 g(1);
+  std::normal_distribution<double> nd;
+  Rls f(4, 0.98, 100);
+  double phi[4] = {0, 0, 0, 0};
+  for (int k = 0; k < 6000; ++k) {
+    phi[3] = phi[2], phi[2] = phi[1], phi[1] = phi[0], phi[0] = nd(g);
+    f.push(phi, 0.5 * phi[0] - 0.3 * phi[1] + 0.2 * phi[2] + 0.1 * phi[3] + 0.01 * nd(g));
+  }
+  const Mat &P = f.cov();
+  CHECK((P - P.transpose()).cwiseAbs().maxCoeff() == 0.0);
+  CHECK(P.cwiseAbs().maxCoeff() < 1.0);
+  CHECK(std::abs(f.weights()(0) - 0.5) < 0.01);
+}
+
 #endif
