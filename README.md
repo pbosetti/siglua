@@ -60,6 +60,7 @@ In a stock Lua 5.4: `local sig = require "siglua"` (put `siglua.so` on `package.
 | `sig.stats()` | mean | count, mean, var (sample, n-1), std, min, max, skew (population g1), kurt (population excess g2), rms |
 | `sig.ewma{alpha=0.1}` or `{tau=s, fs=1}` | EW mean | mean, var, std |
 | `sig.mstats{n=}` (alias `sig.movavg`) | mean of last n (fewer until full) | count, mean, var, std, rms, min, max, median |
+| `sig.quantile{n=, p=}` | quantile(s) of last n (fewer until full), p a fraction in [0,1] (same shape as x) or an array of fractions (array of results, one per fraction); linear interpolation | count, get, reset |
 | `sig.drift{bufpow=4, alpha=0.01, auto_reset=false}` | p-value of the t-test (0.5 until count > 2*2^bufpow) | count, mean, std, p, drifted (1/0), `restart()` (mean = last sample, count 1) |
 | `sig.cusum{target=nil, k=0, h=5, warmup=20}` | +1 rise alarm, -1 fall alarm, 0; target nil = mean of the first `warmup` samples (0 during warmup) | pos, neg, target |
 | `sig.cov()` | `push(v)`, v an array (or matrix, flattened row-major) of d values; returns the mean vector | count, mean (array), cov (d x d, sample), corr (d x d) |
@@ -146,7 +147,7 @@ Matrices are tables of rows, arrays are column vectors, numbers are 1 x 1; singu
 ## Realtime notes
 
 - Memory is allocated only at construction and when the input shape changes.
-- Cost per sample is O(1), except: median, hampel and the median of mstats
+- Cost per sample is O(1), except: median, hampel, quantile and the median of mstats
   (order statistics, O(n) memmove), FIR (O(taps)), and STFT/Welch (O(n log n)
   per completed frame).
 - Return tables (`stft`, `welch`, `amp`, `resample`) are created per call.

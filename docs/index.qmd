@@ -27,7 +27,7 @@ Plot.plot({
 
 | Group | Objects and functions |
 |-------|-----------------------|
-| [Running statistics](statistics.qmd) | `stats`, `ewma`, `mstats`/`movavg`, `drift`, `cusum`, `cov` |
+| [Running statistics](statistics.qmd) | `stats`, `ewma`, `mstats`/`movavg`, `quantile`, `drift`, `cusum`, `cov` |
 | [Filters](filters.qmd) | `lowpass`, `highpass`, `butter`, `notch`, `sos`, `fir`, `fir_design`, `savgol`, `median`, `hampel`, `deriv`, `integ` |
 | [Spectral analysis and correlation](spectral.qmd) | `fft`, `ifft`, `amp`, `window`, `stft`, `welch`, `goertzel`, `peakfreq`, `acf`, `pacf`, `autocorr` |
 | [Events, time and vectors](events.qmd) | `peaks`, `schmitt`, `zerocross`, `time`, `rate`, `resample`, `norm`, `dot`, `cross` |

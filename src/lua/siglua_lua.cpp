@@ -326,6 +326,11 @@ struct SpecObj : Obj<Spectrum> {
   using Obj::Obj;
   bool psd = false, db = false;
 };
+struct QuantObj : Obj<SortedWindow> {
+  using Obj::Obj;
+  std::vector<double> p; // fractions in [0, 1]
+  bool many = false;     // p given as an array: results are arrays
+};
 struct AcObj : Obj<Autocorr> {
   using Obj::Obj;
   double fs = 1, ci = NAN;
@@ -360,6 +365,7 @@ SIGLUA_NAME(Obj<Integ>, "sig.integ")
 SIGLUA_NAME(SpecObj, "sig.spectrum")
 SIGLUA_NAME(Obj<Goertzel>, "sig.goertzel")
 SIGLUA_NAME(AcObj, "sig.autocorr")
+SIGLUA_NAME(QuantObj, "sig.quantile")
 SIGLUA_NAME(Obj<Peaks>, "sig.peaks")
 SIGLUA_NAME(Obj<Schmitt>, "sig.schmitt")
 SIGLUA_NAME(CovObj, "sig.cov")
@@ -442,6 +448,81 @@ int l_mstats(lua_State *L) {
 
 // a distinct function, so that error messages name sig.mstats, not the alias
 int l_movavg(lua_State *L) { return l_mstats(L); }
+
+// Quantiles over the last n samples (all samples while fewer), linear
+// interpolation between order statistics. p: a fraction or an array of them.
+int l_quantile(lua_State *L) {
+  const std::size_t n = opt_count(L, "n", NAN);
+  if (!has_opt(L, "p"))
+    opt_error(L, "p", "is required");
+  lua_getfield(L, 1, "p");
+  const bool many = lua_istable(L, -1);
+  if (!many && !lua_isnumber(L, -1))
+    opt_error(L, "p", "must be a number or an array of numbers");
+  const std::size_t np = many ? lua_rawlen(L, -1) : 1;
+  if (np == 0)
+    opt_error(L, "p", "must not be empty");
+  QuantObj *o = nullptr; // pushed above the p value
+  guard(L, [&] { return o = new_ud<QuantObj>(L, SortedWindow(n)), 1; });
+  o->many = many;
+  o->p.resize(np);
+  for (std::size_t k = 0; k < np; ++k) {
+    double v = NAN;
+    if (many) {
+      lua_rawgeti(L, -2, lua_Integer(k + 1));
+      v = lua_isnumber(L, -1) ? lua_tonumber(L, -1) : NAN;
+      lua_pop(L, 1);
+    } else {
+      v = lua_tonumber(L, -2);
+    }
+    if (!(v >= 0 && v <= 1))
+      opt_error(L, "p", "fractions must be numbers in [0, 1]");
+    o->p[k] = v;
+  }
+  return 1;
+}
+
+// One table shaped as the input per fraction; a bare shaped value for a
+// single p (number p); for number input with an array p, an array.
+int quant_result(lua_State *L, QuantObj *o) {
+  if (o->ch.empty())
+    return lua_pushnil(L), 1;
+  const std::size_t np = o->p.size();
+  auto fill = [&](std::size_t k) {
+    for (std::size_t i = 0; i < o->ch.size(); ++i)
+      o->out[i] = o->ch[i].quantile(o->p[k]);
+  };
+  if (!o->many) {
+    fill(0);
+    push_shaped(L, o->shape, o->out.data());
+    return 1;
+  }
+  lua_createtable(L, int(np), 0);
+  for (std::size_t k = 0; k < np; ++k) {
+    fill(k);
+    push_shaped(L, o->shape, o->out.data());
+    lua_rawseti(L, -2, lua_Integer(k + 1));
+  }
+  return 1;
+}
+
+int m_quant_push(lua_State *L) {
+  QuantObj *o = self<QuantObj>(L);
+  const Shape s = read_input(L, 2, o->in);
+  o->adapt(s);
+  for (std::size_t i = 0; i < o->ch.size(); ++i)
+    o->ch[i].push(o->in[i]);
+  return quant_result(L, o);
+}
+
+int m_quant_get(lua_State *L) { return quant_result(L, self<QuantObj>(L)); }
+
+int m_quant_count(lua_State *L) {
+  QuantObj *o = self<QuantObj>(L);
+  if (o->ch.empty())
+    return lua_pushnil(L), 1;
+  return lua_pushinteger(L, lua_Integer(o->ch[0].size())), 1;
+}
 
 int l_drift(lua_State *L) {
   const double bufpow = opt_num(L, "bufpow", 4), alpha = opt_num(L, "alpha", 0.01);
@@ -1849,6 +1930,11 @@ extern "C" int luaopen_siglua(lua_State *L) {
       GET(M, "std", stdev),   GET(M, "rms", rms),   GET(M, "min", min),
       GET(M, "max", max),     GET(M, "median", median), {nullptr, nullptr}};
   def_obj<M>(L, mstats);
+  const luaL_Reg quantile[] = {{"push", m_quant_push},
+                               {"get", m_quant_get},
+                               {"count", m_quant_count},
+                               {nullptr, nullptr}};
+  def_obj<QuantObj>(L, quantile);
   using D = Obj<Drift>;
   const luaL_Reg drift[] = {GET(D, "count", count),    GET(D, "mean", mean),
                             GET(D, "std", stdev),      GET(D, "p", p),
@@ -1956,6 +2042,7 @@ extern "C" int luaopen_siglua(lua_State *L) {
       {"ewma", l_ewma},
       {"mstats", l_mstats},
       {"movavg", l_movavg},
+      {"quantile", l_quantile},
       {"drift", l_drift},
       {"cusum", l_cusum},
       {"cov", l_cov},

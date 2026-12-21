@@ -3,13 +3,14 @@ title: "Running statistics"
 description: "Cumulative, exponentially weighted and sliding-window statistics, drift and change detection, and running covariance."
 ---
 
-These objects summarise a stream one sample at a time, in constant memory (except the sliding window, which keeps its `n` samples). Pick by the horizon you care about: everything so far ([`sig.stats`](#sig-stats)), a recent past that fades smoothly ([`sig.ewma`](#sig-ewma)), or exactly the last `n` samples ([`sig.mstats`](#sig-mstats)). The detectors ([`sig.drift`](#sig-drift), [`sig.cusum`](#sig-cusum)) turn a stream into an alarm, and [`sig.cov`](#sig-cov) relates several channels to each other.
+These objects summarise a stream one sample at a time, in constant memory (except the sliding window, which keeps its `n` samples). Pick by the horizon you care about: everything so far ([`sig.stats`](#sig-stats)), a recent past that fades smoothly ([`sig.ewma`](#sig-ewma)), or exactly the last `n` samples ([`sig.mstats`](#sig-mstats), and [`sig.quantile`](#sig-quantile) for percentiles of that window). The detectors ([`sig.drift`](#sig-drift), [`sig.cusum`](#sig-cusum)) turn a stream into an alarm, and [`sig.cov`](#sig-cov) relates several channels to each other.
 
 | Constructor | Purpose |
 |---|---|
 | [`sig.stats`](#sig-stats) | Cumulative count, mean, variance, min, max, skewness, kurtosis, rms |
 | [`sig.ewma`](#sig-ewma) | Exponentially weighted mean and variance, by `alpha` or by time constant `tau` |
 | [`sig.mstats`](#sig-mstats) (`sig.movavg`) | Statistics of the last `n` samples, including median |
+| [`sig.quantile`](#sig-quantile) | Exact quantiles of the last `n` samples, one fraction or several |
 | [`sig.drift`](#sig-drift) | Student t-test p-value of the recent mean against the long-run mean |
 | [`sig.cusum`](#sig-cusum) | Two-sided CUSUM change detector |
 | [`sig.cov`](#sig-cov) | Running mean vector, covariance and correlation matrices |
@@ -159,6 +160,78 @@ Notes:
 - The moving mean is pulled by each spike for `n` samples, while the median ignores isolated spikes, and even a two-sample burst, in a 21-sample window. With the median use a window longer than twice the longest burst you want to reject.
 - A moving window delays the signal by about $(n-1)/2$ samples.
 - For smoothing without a window buffer, see [`sig.ewma`](#sig-ewma).
+
+## `sig.quantile{n, p}` {#sig-quantile}
+
+Exact quantiles of the last `n` samples, for one fraction or for several at once. Until `n` samples have arrived the window holds fewer, and `count()` grows from 1 to `n`; the quantile uses the samples present.
+
+**Options**
+
+| Option | Default | Meaning |
+|---|---|---|
+| `n` | required | Window length, a positive integer |
+| `p` | required | A fraction in [0, 1], or a non-empty array of fractions |
+
+**`push(x [, t])`** returns the quantile(s) after the push; `t` is ignored. Each element of `x` (number, array or matrix) is an independent [channel](concepts.qmd#channels).
+
+| `p` | `x` | Result |
+|---|---|---|
+| number | number, array, matrix | Same shape as `x` |
+| array of $k$ fractions | number | Array of $k$ numbers |
+| array of $k$ fractions | array or matrix | Array of $k$ results, `r[j]` shaped like `x` and holding the quantile for `p[j]` |
+
+| Method | Returns |
+|---|---|
+| `get()` | The last result, `nil` before the first push |
+| `count()` | Samples in the window (1 to `n`), `nil` before the first push |
+| `reset()` | Empty the window |
+
+On the sorted window $x_{(1)} \le \dots \le x_{(k)}$ the quantile sits at position $\text{pos} = p\,(k-1)$, counted from 0, and is interpolated linearly between the two neighbouring order statistics: $x_{(i)} + \text{frac}\,(x_{(i+1)} - x_{(i)})$, where $i = \lfloor \text{pos} \rfloor + 1$ and frac is the fractional part of pos. This is the default of numpy (and type 7 of R).
+
+{{< include _gen/statistics/quantile_basic.md >}}
+
+```{ojs}
+//| echo: false
+quantile_basic = FileAttachment("_data/statistics/quantile_basic.csv").csv({typed: true})
+Plot.plot({
+  height: 280, grid: true, color: {legend: true},
+  x: {label: "sample"}, y: {label: null},
+  marks: [
+    Plot.line(quantile_basic.flatMap(d => ["x", "q95", "mean2std"].map(k => ({t: d.t, series: k, v: d[k]}))),
+              {x: "t", y: "v", stroke: "series"})
+  ]
+})
+```
+
+With several fractions, one sorted window serves all of them, so a percentile band costs little more than a single quantile.
+
+{{< include _gen/statistics/quantile_band.md >}}
+
+```{ojs}
+//| echo: false
+quantile_band = FileAttachment("_data/statistics/quantile_band.csv").csv({typed: true})
+Plot.plot({
+  height: 280, grid: true,
+  x: {label: "sample"}, y: {label: null},
+  marks: [
+    Plot.areaY(quantile_band, {x: "t", y1: "q05", y2: "q95", fillOpacity: 0.2}),
+    Plot.line(quantile_band, {x: "t", y: "x", stroke: "#999", strokeOpacity: 0.6}),
+    Plot.line(quantile_band, {x: "t", y: "q50", stroke: "steelblue"})
+  ]
+})
+```
+
+The same layout applies to array input: the result is an array with one entry per fraction, each shaped like `x`.
+
+{{< include _gen/statistics/quantile_channels.md >}}
+
+Notes:
+
+- Cost per push is O(n): there is one sorted window per channel, shared by all fractions, and each push inserts the new value and removes the old one, as for the median of [`sig.mstats`](#sig-mstats). Keep `n` to a few thousand samples.
+- `p = 0.5` gives the median, `p = 0` the minimum and `p = 1` the maximum of the window, as `median()`, `min()` and `max()` of [`sig.mstats`](#sig-mstats). Use `sig.mstats` when you also need the mean or the spread.
+- The quantile ignores how far an outlier is, only how many values lie above it. In the first example the 95th percentile stays at 0.912 across samples 599 and 600, while mean + 2 std moves from 1.59 to 1.43 as outliers enter and leave the window.
+- A moving window delays the signal by about $(n-1)/2$ samples; a high percentile needs enough samples, so with `n = 20` the 95th percentile is almost the maximum.
+- Errors: a missing `p` (`option 'p' is required`), a fraction that is not a number in [0, 1] (`option 'p' fractions must be numbers in [0, 1]`) and an empty array (`option 'p' must not be empty`).
 
 ## `sig.drift{bufpow, alpha, auto_reset}` {#sig-drift}
 
@@ -314,7 +387,7 @@ Notes:
 | What is the level now, with a smooth fade of the past, at an irregular rate? | [`sig.ewma{tau}`](#sig-ewma) |
 | What is the level now, at a fixed rate and cheaply? | [`sig.ewma{alpha}`](#sig-ewma) |
 | What is the mean, min, max or median of exactly the last `n` samples? | [`sig.mstats`](#sig-mstats) |
+| What is the 5th, 50th or 95th percentile of the last `n` samples? | [`sig.quantile`](#sig-quantile) |
 | How do I reject isolated spikes? | [`sig.mstats`](#sig-mstats) (`median`) |
-| Has the signal moved away from its long-run level? | [`sig.drift`](#sig-drift) |
-| Did the mean shift by a small amount, in either direction? | [`sig.cusum`](#sig-cusum) |
+| Has the signal moved away from its long-run level? XX shift by a small amount, in either direction? | [`sig.cusum`](#sig-cusum) |
 | How are several channels related? | [`sig.cov`](#sig-cov) |
