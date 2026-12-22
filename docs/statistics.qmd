@@ -3,13 +3,13 @@ title: "Running statistics"
 description: "Cumulative, exponentially weighted and sliding-window statistics, drift and change detection, and running covariance."
 ---
 
-These objects summarise a stream one sample at a time, in constant memory (except the sliding window, which keeps its `n` samples). Pick by the horizon you care about: everything so far ([`sig.stats`](#sig-stats)), a recent past that fades smoothly ([`sig.ewma`](#sig-ewma)), or exactly the last `n` samples ([`sig.mstats`](#sig-mstats), and [`sig.quantile`](#sig-quantile) for percentiles of that window). The detectors ([`sig.drift`](#sig-drift), [`sig.cusum`](#sig-cusum)) turn a stream into an alarm, and [`sig.cov`](#sig-cov) relates several channels to each other.
+These objects summarise a stream one sample at a time, in constant memory (except the sliding window, which keeps its `n` samples). Pick by the horizon you care about: everything so far ([`sig.stats`](#sig-stats)), a recent past that fades smoothly ([`sig.ewma`](#sig-ewma)), or exactly the last `n` samples ([`sig.stats{n}`](#sig-stats-window), with quantiles when you ask for them, or [`sig.quantile`](#sig-quantile) for percentiles alone). The detectors ([`sig.drift`](#sig-drift), [`sig.cusum`](#sig-cusum)) turn a stream into an alarm, and [`sig.cov`](#sig-cov) relates several channels to each other.
 
 | Constructor | Purpose |
 |---|---|
-| [`sig.stats`](#sig-stats) | Cumulative count, mean, variance, min, max, skewness, kurtosis, rms |
+| [`sig.stats`](#sig-stats) | Count, mean, variance, min, max, skewness, kurtosis, rms: cumulative, or of the last `n` samples with optional quantiles |
 | [`sig.ewma`](#sig-ewma) | Exponentially weighted mean and variance, by `alpha` or by time constant `tau` |
-| [`sig.mstats`](#sig-mstats) (`sig.movavg`) | Statistics of the last `n` samples, including median |
+| [`sig.mstats`](#sig-mstats) (`sig.movavg`) | `sig.stats{n}` with the median on by default |
 | [`sig.quantile`](#sig-quantile) | Exact quantiles of the last `n` samples, one fraction or several |
 | [`sig.drift`](#sig-drift) | Student t-test p-value of the recent mean against the long-run mean |
 | [`sig.cusum`](#sig-cusum) | Two-sided CUSUM change detector |
@@ -17,11 +17,13 @@ These objects summarise a stream one sample at a time, in constant memory (excep
 
 All objects except `sig.cov` work on [channels](concepts.qmd#channels): a number, an array or a matrix goes in, and the same shape comes out; each element is an independent channel. `push(x [, t])` returns the main output and `reset()` restores the fresh state. Getters return `nil` before the first push and `NaN` while a statistic is undefined (see [errors](concepts.qmd#errors)). The optional timestamp `t` is only used by `sig.ewma` in `tau` mode (see [time](concepts.qmd#time)).
 
-## `sig.stats()` {#sig-stats}
+## `sig.stats()` and `sig.stats{n, p}` {#sig-stats}
 
-Cumulative statistics over every sample since construction or `reset()`. The mean and the second moment use Welford's update, $\bar x_n = \bar x_{n-1} + (x_n - \bar x_{n-1})/n$, and the third and fourth central moments use the Pébay update formulas, so the results stay accurate on long runs and with a large offset. Memory and time per sample are constant.
+Without options: cumulative statistics over every sample since construction or `reset()`. With `n`: the same statistics over the [last `n` samples](#sig-stats-window).
 
-**Options:** none.
+The cumulative form: The mean and the second moment use Welford's update, $\bar x_n = \bar x_{n-1} + (x_n - \bar x_{n-1})/n$, and the third and fourth central moments use the Pébay update formulas, so the results stay accurate on long runs and with a large offset. Memory and time per sample are constant.
+
+**Options:** none for the cumulative form; see [the window](#sig-stats-window) for `n` and `p`.
 
 **`push(x [, t])`** returns the current mean; `t` is ignored.
 
@@ -45,7 +47,30 @@ A vector input gives one set of statistics per component:
 Notes:
 
 - `var` and `std` use $n-1$ (sample), while `skew`, `kurt` and `rms` use $n$ (population). They are not bias-corrected small-sample estimators.
-- Because it never forgets, `sig.stats` is the wrong tool for a signal whose level changes; use [`sig.ewma`](#sig-ewma) or [`sig.mstats`](#sig-mstats).
+- Because it never forgets, the cumulative `sig.stats()` is the wrong tool for a signal whose level changes; use [`sig.ewma`](#sig-ewma) or a [window](#sig-stats-window).
+
+### Sliding window: `sig.stats{n, p}` {#sig-stats-window}
+
+The same methods over the last `n` samples. Until `n` samples have arrived the window holds fewer, and `count()` grows from 1 to `n`; all statistics use the samples present. Quantiles are computed only if you ask for them with `p`, because they need the window kept sorted, which costs much more than everything else.
+
+| Option | Default | Meaning |
+|---|---|---|
+| `n` | required | Window length, a positive integer |
+| `p` | none | A fraction in [0, 1] or an array of them. Non-empty: the window is kept sorted, and `median()` and `quantile()` become available. Absent or `{}`: they raise an error |
+
+Besides the methods of the cumulative form (over the window):
+
+| Method | Returns |
+|---|---|
+| `median()` | Median of the window (needs `p`) |
+| `quantile()` | Quantiles at the fractions `p`, linear interpolation, shaped as in [`sig.quantile`](#sig-quantile): for a number `p`, the shape of `x`; for an array `p`, an array of those, one per fraction (needs `p`) |
+
+Cost and accuracy:
+
+- Without `p`, push is O(1) whatever `n`: the moments come from sums of powers of $x - c$, updated as samples enter and leave, with the shift $c$ reset to the mean and the sums recomputed from the window every `n` samples (an O(n) step once per `n` pushes). `min` and `max` come from monotonic queues. Memory is about $5n$ numbers per channel ($7n$ with `p`).
+- With `p`, each push also inserts the new value into a sorted copy and removes the old one with an O(n) `memmove`: fast up to a few thousand samples, slow for long windows. At `n = 4096` it is about 20 times slower than without `p` (`bench/bench.lua`).
+- A huge outlier that has left the window can leave a rounding residue in `kurt` (it enters as $x^4$) until the next recompute, at most `n` samples later; `mean` and `var` are not visibly affected.
+- There are no quantiles over all samples: `sig.stats{p = ...}` without `n` is an error.
 
 ## `sig.ewma{alpha}` and `sig.ewma{tau, fs}` {#sig-ewma}
 
@@ -119,13 +144,14 @@ Notes:
 
 ## `sig.mstats{n}` and `sig.movavg` {#sig-mstats}
 
-Statistics of the last `n` samples. `sig.movavg` is an alias for the same constructor. Until `n` samples have arrived the window holds fewer, and `count()` grows from 1 to `n`; all statistics use the samples present.
+Statistics of the last `n` samples: the same object as [`sig.stats{n, p}`](#sig-stats-window), except that `p` defaults to 0.5, so `median()` works without asking. `sig.movavg` is an alias for the same constructor. Pass `p = {}` to drop the sorted window, or use `sig.stats{n}`, when you need only the moments and min/max: push is then O(1) instead of O(n).
 
 **Options**
 
 | Option | Default | Meaning |
 |---|---|---|
 | `n` | required | Window length, a positive integer |
+| `p` | 0.5 | Fractions for `quantile()`, as in [`sig.stats{n, p}`](#sig-stats-window); `{}`: no sorted window |
 
 **`push(x [, t])`** returns the moving mean; `t` is ignored.
 
@@ -135,10 +161,12 @@ Statistics of the last `n` samples. `sig.movavg` is an alias for the same constr
 | `mean()` | Mean of the window |
 | `var()`, `std()` | Sample variance (n-1) and standard deviation; `NaN` with one sample |
 | `rms()` | $\sqrt{\bar x^2 + M_2/m}$ over the $m$ samples present |
+| `skew()`, `kurt()` | As for [`sig.stats`](#sig-stats), over the window |
 | `min()`, `max()`, `median()` | Order statistics of the window |
+| `quantile()` | Quantiles at `p` (the median by default) |
 | `reset()` | Empty the window |
 
-The mean and variance are updated in O(1) when the oldest sample is replaced. The window is also kept sorted so that `min`, `max` and `median` can be read directly; each push inserts the new value and removes the old one with an O(n) `memmove`, which is fast for the window lengths typical of control loops (up to a few thousand) but not for very long windows. Since the running updates accumulate rounding error, the mean and variance are recomputed from the window every $4n$ samples.
+Cost and accuracy are those of [the window](#sig-stats-window) with `p`: O(n) per push for the sorted copy.
 
 {{< include _gen/statistics/mstats_spikes.md >}}
 
@@ -227,8 +255,8 @@ The same layout applies to array input: the result is an array with one entry pe
 
 Notes:
 
-- Cost per push is O(n): there is one sorted window per channel, shared by all fractions, and each push inserts the new value and removes the old one, as for the median of [`sig.mstats`](#sig-mstats). Keep `n` to a few thousand samples.
-- `p = 0.5` gives the median, `p = 0` the minimum and `p = 1` the maximum of the window, as `median()`, `min()` and `max()` of [`sig.mstats`](#sig-mstats). Use `sig.mstats` when you also need the mean or the spread.
+- Cost per push is O(n): there is one sorted window per channel, shared by all fractions, and each push inserts the new value and removes the old one, as for [`sig.stats{n, p}`](#sig-stats-window). Keep `n` to a few thousand samples.
+- `p = 0.5` gives the median, `p = 0` the minimum and `p = 1` the maximum of the window, as `median()`, `min()` and `max()` of [`sig.stats{n, p}`](#sig-stats-window). Use `sig.stats{n, p}` when you also need the mean or the spread: `quantile()` there returns the same values, while `push` returns the mean.
 - The quantile ignores how far an outlier is, only how many values lie above it. In the first example the 95th percentile stays at 0.912 across samples 599 and 600, while mean + 2 std moves from 1.59 to 1.43 as outliers enter and leave the window.
 - A moving window delays the signal by about $(n-1)/2$ samples; a high percentile needs enough samples, so with `n = 20` the 95th percentile is almost the maximum.
 - Errors: a missing `p` (`option 'p' is required`), a fraction that is not a number in [0, 1] (`option 'p' fractions must be numbers in [0, 1]`) and an empty array (`option 'p' must not be empty`).
@@ -386,8 +414,10 @@ Notes:
 | Is the distribution skewed or heavy-tailed? | [`sig.stats`](#sig-stats) (`skew`, `kurt`) |
 | What is the level now, with a smooth fade of the past, at an irregular rate? | [`sig.ewma{tau}`](#sig-ewma) |
 | What is the level now, at a fixed rate and cheaply? | [`sig.ewma{alpha}`](#sig-ewma) |
-| What is the mean, min, max or median of exactly the last `n` samples? | [`sig.mstats`](#sig-mstats) |
+| What is the mean, spread, min or max of exactly the last `n` samples? | [`sig.stats{n}`](#sig-stats-window) |
+| ... and the median or percentiles too? | [`sig.stats{n, p}`](#sig-stats-window), [`sig.mstats`](#sig-mstats) |
 | What is the 5th, 50th or 95th percentile of the last `n` samples? | [`sig.quantile`](#sig-quantile) |
 | How do I reject isolated spikes? | [`sig.mstats`](#sig-mstats) (`median`) |
-| Has the signal moved away from its long-run level? XX shift by a small amount, in either direction? | [`sig.cusum`](#sig-cusum) |
+| Has the signal moved away from its long-run level? | [`sig.drift`](#sig-drift) |
+| Did the mean shift by a small amount, in either direction? | [`sig.cusum`](#sig-cusum) |
 | How are several channels related? | [`sig.cov`](#sig-cov) |

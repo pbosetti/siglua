@@ -58,8 +58,9 @@ In a stock Lua 5.4: `local sig = require "siglua"` (put `siglua.so` on `package.
 | Constructor | push returns | getters / methods |
 |---|---|---|
 | `sig.stats()` | mean | count, mean, var (sample, n-1), std, min, max, skew (population g1), kurt (population excess g2), rms |
+| `sig.stats{n=, p=}` | mean of last n (fewer until full) | as `sig.stats()` over the window, O(1) per push; with p (a fraction or a non-empty array) also median, quantile (shaped as `sig.quantile`), O(n) per push |
 | `sig.ewma{alpha=0.1}` or `{tau=s, fs=1}` | EW mean | mean, var, std |
-| `sig.mstats{n=}` (alias `sig.movavg`) | mean of last n (fewer until full) | count, mean, var, std, rms, min, max, median |
+| `sig.mstats{n=, p=0.5}` (alias `sig.movavg`) | mean of last n (fewer until full) | `sig.stats{n=, p=}` with p defaulting to 0.5 |
 | `sig.quantile{n=, p=}` | quantile(s) of last n (fewer until full), p a fraction in [0,1] (same shape as x) or an array of fractions (array of results, one per fraction); linear interpolation | count, get, reset |
 | `sig.drift{bufpow=4, alpha=0.01, auto_reset=false}` | p-value of the t-test (0.5 until count > 2*2^bufpow) | count, mean, std, p, drifted (1/0), `restart()` (mean = last sample, count 1) |
 | `sig.cusum{target=nil, k=0, h=5, warmup=20}` | +1 rise alarm, -1 fall alarm, 0; target nil = mean of the first `warmup` samples (0 during warmup) | pos, neg, target |
@@ -147,9 +148,10 @@ Matrices are tables of rows, arrays are column vectors, numbers are 1 x 1; singu
 ## Realtime notes
 
 - Memory is allocated only at construction and when the input shape changes.
-- Cost per sample is O(1), except: median, hampel, quantile and the median of mstats
+- Cost per sample is O(1), except: median, hampel, quantile, mstats and `stats{n, p}`
   (order statistics, O(n) memmove), FIR (O(taps)), and STFT/Welch (O(n log n)
-  per completed frame).
+  per completed frame). Windowed stats also recompute their sums from the
+  window once every n samples (one O(n) push in n).
 - Return tables (`stft`, `welch`, `amp`, `resample`) are created per call.
 
 ## C++ usage

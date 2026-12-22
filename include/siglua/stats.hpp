@@ -53,25 +53,39 @@ private:
   std::size_t _n = 0;
 };
 
-/// Statistics over the last `n` samples (fewer until full). push returns the mean.
+/// Statistics over the last `n` samples (fewer until full). push returns the
+/// mean and is O(1) (moments from power sums about a shift, recomputed every
+/// n samples; min/max by monotonic queues). With `sorted`, the window is also
+/// kept sorted for median() and quantile(), at O(n) per push; without, those
+/// return NaN.
 class MStats {
 public:
-  explicit MStats(std::size_t n);
+  explicit MStats(std::size_t n, bool sorted = true);
   double push(double x, double = NAN);
-  double count() const { return double(_w.size()); }
-  double mean() const { return _w.size() ? _mean : NAN; }
+  double count() const { return double(_k); }
+  double mean() const { return _k ? _c + _s1 / double(_k) : NAN; }
   double var() const;
   double stdev() const { return std::sqrt(var()); }
   double rms() const;
-  double min() const { return _w.size() ? _w.min() : NAN; }
-  double max() const { return _w.size() ? _w.max() : NAN; }
-  double median() const { return _w.size() ? _w.median() : NAN; }
+  double min() const { return _k ? _lo.value() : NAN; }
+  double max() const { return _k ? _hi.value() : NAN; }
+  double skew() const; ///< population skewness g1 of the window
+  double kurt() const; ///< population excess kurtosis g2 of the window
+  bool sorted() const { return _sorted; }
+  double median() const { return quantile(0.5); }
+  /// Linear interpolation between order statistics, q in [0, 1].
+  double quantile(double q) const { return _sorted && _k ? _sw.quantile(q) : NAN; }
 
 private:
   void recompute();
-  SortedWindow _w;
-  double _mean = 0, _m2 = 0;
-  std::size_t _since = 0;
+  double m2() const; ///< central sums of the window
+  std::vector<double> _ring;
+  WindowExtreme<false> _lo;
+  WindowExtreme<true> _hi;
+  SortedWindow _sw; // capacity 1 unless sorted
+  bool _sorted;
+  std::size_t _head = 0, _k = 0, _since = 0;
+  double _c = 0, _s1 = 0, _s2 = 0, _s3 = 0, _s4 = 0; // sums of (x - _c)^p
 };
 
 /// Drift detector after pbosetti/recurstats: running mean and standard

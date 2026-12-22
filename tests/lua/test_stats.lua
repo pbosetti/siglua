@@ -76,6 +76,31 @@ end
 local mm = sig.mstats{n = 2}
 mm:push({1, 100}); arr(mm:push({3, 200}), {2, 150}, 1e-12)
 
+-- stats{n}: the same window, O(1), no median unless p is non-empty
+local sw, sq, ms2 = sig.stats{n = N}, sig.stats{n = N, p = {0.25, 0.75}}, sig.mstats{n = N}
+local qq = sig.quantile{n = N, p = {0.25, 0.75}}
+for i, x in ipairs(xs) do
+  near(sw:push(x), ms2:push(x), 1e-12, "stats{n} mean " .. i)
+  sq:push(x); qq:push(x)
+  if i > 1 then near(sw:var(), ms2:var(), 1e-12) end; near(sw:min(), ms2:min()); near(sw:max(), ms2:max())
+  arr(sq:quantile(), qq:get(), 1e-12, "stats{n, p} quantile " .. i)
+  near(sq:median(), ms2:median(), 1e-12)
+  near(ms2:quantile(), ms2:median(), 1e-12, "mstats default p = 0.5")
+  if i >= N then
+    local w, m, m2, m3 = {}, 0, 0, 0
+    for j = i - N + 1, i do w[#w + 1] = xs[j]; m = m + xs[j] / N end
+    for _, y in ipairs(w) do m2 = m2 + (y - m) ^ 2; m3 = m3 + (y - m) ^ 3 end
+    if m2 > 0 then near(sw:skew(), math.sqrt(N) * m3 / m2 ^ 1.5, 1e-9, "window skew " .. i) end
+  end
+end
+fails(function() sw:median() end, "option p")
+fails(function() sig.stats{n = 4, p = {}}:quantile() end, "option p")
+fails(function() sig.mstats{n = 4, p = {}}:median() end, "option p")
+fails(function() sig.stats{p = 0.5} end, "needs n")
+fails(function() sig.stats{n = 4, p = 2} end, "[0, 1]")
+local sc = sig.stats{n = 2, p = 0.5}
+sc:push({1, 100}); arr(sc:push({3, 200}), {2, 150}, 1e-12); arr(sc:quantile(), {2, 150}, 1e-12)
+
 -- drift: p = 0.5 until enough samples; stationary noise-free ramp then step gives small p
 local d = sig.drift{bufpow = 2}
 for i = 1, 5 do near(d:push(1 + (i % 2) * 0.01), 0.5, 1e-12, "drift early") end

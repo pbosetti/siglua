@@ -99,49 +99,66 @@ double Ewma::push(double x, double t) {
 }
 
 // MStats ---------------------------------------------------------------------
-MStats::MStats(std::size_t n) : _w(n) {
+MStats::MStats(std::size_t n, bool sorted)
+    : _ring(n), _lo(n ? n : 1), _hi(n ? n : 1), _sw(sorted && n ? n : 1),
+      _sorted(sorted) {
   if (n < 1)
     throw std::invalid_argument("mstats: n must be >= 1");
 }
-
 double MStats::push(double x, double) {
-  const double k = double(_w.size());
-  if (!_w.full()) { // growing: Welford
-    const double d = x - _mean;
-    _mean += d / (k + 1);
-    _m2 += d * (x - _mean);
-  } else { // replace the oldest
-    const double old = _w.oldest(), m0 = _mean;
-    _mean += (x - old) / k;
-    _m2 += (x - old) * (x - _mean + old - m0);
+  const std::size_t n = _ring.size();
+  if (_k == 0)
+    _c = x;
+  if (_k == n) { // drop the oldest
+    const double d = _ring[_head] - _c, d2 = d * d;
+    _s1 -= d, _s2 -= d2, _s3 -= d2 * d, _s4 -= d2 * d2;
+  } else {
+    ++_k;
   }
-  _w.push(x);
-  if (++_since >= 4 * _w.capacity()) // rounding drift of the updates
+  const double d = x - _c, d2 = d * d;
+  _s1 += d, _s2 += d2, _s3 += d2 * d, _s4 += d2 * d2;
+  _ring[_head] = x;
+  _head = (_head + 1) % n;
+  _lo.push(x);
+  _hi.push(x);
+  if (_sorted)
+    _sw.push(x);
+  if (++_since >= n) // rounding drift of the updates, and a shift near the mean
     recompute();
-  return _mean;
+  return mean();
 }
-
 void MStats::recompute() {
   _since = 0;
-  const auto &v = _w.sorted();
-  double m = 0;
-  for (double x : v)
-    m += x;
-  m /= double(v.size());
-  double s = 0;
-  for (double x : v)
-    s += (x - m) * (x - m);
-  _mean = m;
-  _m2 = s;
+  _c = mean();
+  _s1 = _s2 = _s3 = _s4 = 0;
+  for (std::size_t i = 0; i < _k; ++i) { // the first _k slots, in any order
+    const double d = _ring[i] - _c, d2 = d * d;
+    _s1 += d, _s2 += d2, _s3 += d2 * d, _s4 += d2 * d2;
+  }
 }
-
-double MStats::var() const {
-  return _w.size() > 1 ? std::max(_m2, 0.0) / double(_w.size() - 1) : NAN;
+double MStats::m2() const {
+  return std::max(_s2 - _s1 * _s1 / double(_k), 0.0);
 }
-
+double MStats::var() const { return _k > 1 ? m2() / double(_k - 1) : NAN; }
 double MStats::rms() const {
-  return _w.size() ? std::sqrt(_mean * _mean + std::max(_m2, 0.0) / double(_w.size()))
-                   : NAN;
+  if (!_k)
+    return NAN;
+  const double m = mean();
+  return std::sqrt(m * m + m2() / double(_k));
+}
+double MStats::skew() const {
+  const double M2 = _k > 2 ? m2() : 0, N = double(_k), m = _s1 / N;
+  if (!(M2 > 0))
+    return NAN;
+  const double M3 = _s3 - 3 * m * _s2 + 2 * N * m * m * m;
+  return std::sqrt(N) * M3 / std::pow(M2, 1.5);
+}
+double MStats::kurt() const {
+  const double M2 = _k > 3 ? m2() : 0, N = double(_k), m = _s1 / N;
+  if (!(M2 > 0))
+    return NAN;
+  const double M4 = _s4 - 4 * m * _s3 + 6 * m * m * _s2 - 3 * N * m * m * m * m;
+  return N * M4 / (M2 * M2) - 3;
 }
 
 // Drift ----------------------------------------------------------------------

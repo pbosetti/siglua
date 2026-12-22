@@ -98,18 +98,47 @@ TEST_CASE("Ewma") {
 TEST_CASE("MStats sliding window") {
   const std::size_t n = 5;
   const auto v = randvec(16 * n * 3, -10, 10);
-  MStats w(n);
-  for (std::size_t i = 0; i < v.size(); ++i) {
-    w.push(v[i]);
-    const std::size_t len = std::min(n, i + 1), s = i + 1 - len;
-    std::vector<double> win(v.begin() + s, v.begin() + i + 1);
-    CHECK(w.count() == double(len));
-    CHECK(close(w.mean(), mean_of(win.data(), len), 1e-9));
-    if (len > 1) CHECK(close(w.var(), svar_of(win.data(), len), 1e-9)); // sample variance assumed
-    CHECK(w.min() == *std::min_element(win.begin(), win.end()));
-    CHECK(w.max() == *std::max_element(win.begin(), win.end()));
-    std::sort(win.begin(), win.end());
-    if (len % 2 == 1) CHECK(close(w.median(), win[len / 2], 1e-12));
+  for (bool sorted : {true, false}) {
+    CAPTURE(sorted);
+    MStats w(n, sorted);
+    for (std::size_t i = 0; i < v.size(); ++i) {
+      w.push(v[i]);
+      const std::size_t len = std::min(n, i + 1), s = i + 1 - len;
+      std::vector<double> win(v.begin() + s, v.begin() + i + 1);
+      CHECK(w.count() == double(len));
+      const double m = mean_of(win.data(), len);
+      CHECK(close(w.mean(), m, 1e-9));
+      if (len > 1) CHECK(close(w.var(), svar_of(win.data(), len), 1e-9)); // sample variance assumed
+      double m2 = 0, m3 = 0, m4 = 0;
+      for (double x : win) m2 += (x - m) * (x - m), m3 += std::pow(x - m, 3), m4 += std::pow(x - m, 4);
+      if (len > 2) CHECK(close(w.skew(), std::sqrt(double(len)) * m3 / std::pow(m2, 1.5), 1e-7));
+      if (len > 3) CHECK(close(w.kurt(), double(len) * m4 / (m2 * m2) - 3, 1e-7));
+      CHECK(close(w.rms(), std::sqrt(m * m + m2 / double(len)), 1e-9));
+      CHECK(w.min() == *std::min_element(win.begin(), win.end()));
+      CHECK(w.max() == *std::max_element(win.begin(), win.end()));
+      std::sort(win.begin(), win.end());
+      if (sorted && len % 2 == 1) CHECK(close(w.median(), win[len / 2], 1e-12));
+      if (sorted) {
+        const double pos = 0.25 * double(len - 1), fl = std::floor(pos);
+        const std::size_t j = std::size_t(fl);
+        const double q = j + 1 < len ? win[j] + (pos - fl) * (win[j + 1] - win[j]) : win[j];
+        CHECK(close(w.quantile(0.25), q, 1e-12));
+      }
+      if (!sorted) CHECK(std::isnan(w.median()));
+    }
+  }
+  SUBCASE("min and max on ramps") {
+    MStats w(4, false);
+    for (int i = 0; i < 20; ++i) {
+      w.push(i);
+      CHECK(w.max() == i);
+      CHECK(w.min() == std::max(0, i - 3));
+    }
+    for (int i = -1; i > -20; --i) {
+      w.push(i);
+      CHECK(w.min() == i);
+      if (i <= -4) CHECK(w.max() == i + 3);
+    }
   }
 }
 

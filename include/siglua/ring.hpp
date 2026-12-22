@@ -48,4 +48,30 @@ private:
   std::size_t _head = 0;
 };
 
+/// Minimum (or maximum, with Max) of the last `n` pushed values, O(1)
+/// amortised per push: a monotonic queue in a fixed buffer (no allocation
+/// after construction). Inputs must not be NaN.
+template <bool Max> class WindowExtreme {
+public:
+  explicit WindowExtreme(std::size_t n) : _q(n) {}
+  void push(double x) {
+    const std::size_t n = _q.size();
+    if (_len && _q[_first].seq + n <= _seq) // the front left the window
+      _first = (_first + 1) % n, --_len;
+    while (_len && !(Max ? back().v > x : back().v < x)) // dominated by x
+      --_len;
+    _q[(_first + _len++) % n] = {x, _seq++};
+  }
+  double value() const { return _q[_first].v; } ///< valid after a push
+
+private:
+  struct Item {
+    double v;
+    std::size_t seq;
+  };
+  Item &back() { return _q[(_first + _len - 1) % _q.size()]; }
+  std::vector<Item> _q;
+  std::size_t _first = 0, _len = 0, _seq = 0;
+};
+
 } // namespace siglua

@@ -326,10 +326,15 @@ struct SpecObj : Obj<Spectrum> {
   using Obj::Obj;
   bool psd = false, db = false;
 };
-struct QuantObj : Obj<SortedWindow> {
-  using Obj::Obj;
+struct Fractions {
   std::vector<double> p; // fractions in [0, 1]
   bool many = false;     // p given as an array: results are arrays
+};
+struct QuantObj : Obj<SortedWindow>, Fractions {
+  using Obj::Obj;
+};
+struct MStatsObj : Obj<MStats>, Fractions { // p empty: not sorted
+  using Obj::Obj;
 };
 struct AcObj : Obj<Autocorr> {
   using Obj::Obj;
@@ -352,7 +357,7 @@ struct ResObj {
 #define SIGLUA_NAME(U, s) template <> constexpr const char *kName<U> = s;
 SIGLUA_NAME(Obj<Stats>, "sig.stats")
 SIGLUA_NAME(Obj<Ewma>, "sig.ewma")
-SIGLUA_NAME(Obj<MStats>, "sig.mstats")
+SIGLUA_NAME(MStatsObj, "sig.mstats")
 SIGLUA_NAME(Obj<Drift>, "sig.drift")
 SIGLUA_NAME(Obj<Cusum>, "sig.cusum")
 SIGLUA_NAME(Obj<Lowpass1>, "sig.lowpass")
@@ -427,8 +432,57 @@ template <class U> void def_obj(lua_State *L, const luaL_Reg *extra) {
 #define GET(U, name, fn) {name, m_get<U, &U::chan::fn>}
 
 // Constructors: statistics ---------------------------------------------------
+// Reads option p (a fraction or an array of them, in [0, 1]) into f. Call with
+// the object holding f on the stack, so that an error cannot leak f.
+void read_fractions(lua_State *L, Fractions &f, bool allow_empty) {
+  lua_getfield(L, 1, "p");
+  f.many = lua_istable(L, -1);
+  if (!f.many && !lua_isnumber(L, -1))
+    opt_error(L, "p", "must be a number or an array of numbers");
+  const std::size_t np = f.many ? lua_rawlen(L, -1) : 1;
+  if (np == 0 && !allow_empty)
+    opt_error(L, "p", "must not be empty");
+  f.p.resize(np);
+  for (std::size_t k = 0; k < np; ++k) {
+    double v = NAN;
+    if (f.many) {
+      lua_rawgeti(L, -1, lua_Integer(k + 1));
+      v = lua_isnumber(L, -1) ? lua_tonumber(L, -1) : NAN;
+      lua_pop(L, 1);
+    } else {
+      v = lua_tonumber(L, -1);
+    }
+    if (!(v >= 0 && v <= 1))
+      opt_error(L, "p", "fractions must be numbers in [0, 1]");
+    f.p[k] = v;
+  }
+  lua_pop(L, 1);
+}
+
+// Window of n samples; sorted (median, quantile) when p is non-empty, or by
+// default for sig.mstats (p = 0.5).
+int windowed_stats(lua_State *L, bool sorted) {
+  const std::size_t n = opt_count(L, "n", NAN);
+  const bool has_p = has_opt(L, "p");
+  if (has_p) {
+    lua_getfield(L, 1, "p");
+    sorted = !lua_istable(L, -1) || lua_rawlen(L, -1) > 0;
+    lua_pop(L, 1);
+  }
+  MStatsObj *o = nullptr;
+  guard(L, [&] { return o = new_ud<MStatsObj>(L, MStats(n, sorted)), 1; });
+  if (has_p)
+    read_fractions(L, *o, true);
+  else if (sorted)
+    o->p.assign(1, 0.5);
+  return 1;
+}
+
 int l_stats(lua_State *L) {
-  check_opts(L);
+  if (has_opt(L, "n"))
+    return windowed_stats(L, false);
+  if (has_opt(L, "p"))
+    opt_error(L, "p", "needs n (no quantiles over all samples)");
   return guard(L, [&] { return new_ud<Obj<Stats>>(L, Stats{}), 1; });
 }
 
@@ -441,10 +495,7 @@ int l_ewma(lua_State *L) {
   });
 }
 
-int l_mstats(lua_State *L) {
-  const std::size_t n = opt_count(L, "n", NAN);
-  return guard(L, [&] { return new_ud<Obj<MStats>>(L, MStats(n)), 1; });
-}
+int l_mstats(lua_State *L) { return windowed_stats(L, true); }
 
 // a distinct function, so that error messages name sig.mstats, not the alias
 int l_movavg(lua_State *L) { return l_mstats(L); }
@@ -455,36 +506,15 @@ int l_quantile(lua_State *L) {
   const std::size_t n = opt_count(L, "n", NAN);
   if (!has_opt(L, "p"))
     opt_error(L, "p", "is required");
-  lua_getfield(L, 1, "p");
-  const bool many = lua_istable(L, -1);
-  if (!many && !lua_isnumber(L, -1))
-    opt_error(L, "p", "must be a number or an array of numbers");
-  const std::size_t np = many ? lua_rawlen(L, -1) : 1;
-  if (np == 0)
-    opt_error(L, "p", "must not be empty");
-  QuantObj *o = nullptr; // pushed above the p value
+  QuantObj *o = nullptr;
   guard(L, [&] { return o = new_ud<QuantObj>(L, SortedWindow(n)), 1; });
-  o->many = many;
-  o->p.resize(np);
-  for (std::size_t k = 0; k < np; ++k) {
-    double v = NAN;
-    if (many) {
-      lua_rawgeti(L, -2, lua_Integer(k + 1));
-      v = lua_isnumber(L, -1) ? lua_tonumber(L, -1) : NAN;
-      lua_pop(L, 1);
-    } else {
-      v = lua_tonumber(L, -2);
-    }
-    if (!(v >= 0 && v <= 1))
-      opt_error(L, "p", "fractions must be numbers in [0, 1]");
-    o->p[k] = v;
-  }
+  read_fractions(L, *o, false);
   return 1;
 }
 
 // One table shaped as the input per fraction; a bare shaped value for a
 // single p (number p); for number input with an array p, an array.
-int quant_result(lua_State *L, QuantObj *o) {
+template <class U> int quant_result(lua_State *L, U *o) {
   if (o->ch.empty())
     return lua_pushnil(L), 1;
   const std::size_t np = o->p.size();
@@ -516,6 +546,19 @@ int m_quant_push(lua_State *L) {
 }
 
 int m_quant_get(lua_State *L) { return quant_result(L, self<QuantObj>(L)); }
+
+// median and quantile of windowed stats need the sorted window (option p).
+MStatsObj *sorted_stats(lua_State *L) {
+  MStatsObj *o = self<MStatsObj>(L);
+  if (!o->proto.sorted())
+    luaL_error(L, "median and quantile need option p (non-empty)");
+  return o;
+}
+int m_ms_median(lua_State *L) {
+  sorted_stats(L);
+  return m_get<MStatsObj, &MStats::median>(L);
+}
+int m_ms_quantile(lua_State *L) { return quant_result(L, sorted_stats(L)); }
 
 int m_quant_count(lua_State *L) {
   QuantObj *o = self<QuantObj>(L);
@@ -1924,11 +1967,12 @@ extern "C" int luaopen_siglua(lua_State *L) {
   const luaL_Reg ewma[] = {GET(E, "mean", mean), GET(E, "var", var),
                            GET(E, "std", stdev), {nullptr, nullptr}};
   def_obj<E>(L, ewma);
-  using M = Obj<MStats>;
+  using M = MStatsObj;
   const luaL_Reg mstats[] = {
       GET(M, "count", count), GET(M, "mean", mean), GET(M, "var", var),
       GET(M, "std", stdev),   GET(M, "rms", rms),   GET(M, "min", min),
-      GET(M, "max", max),     GET(M, "median", median), {nullptr, nullptr}};
+      GET(M, "max", max),     GET(M, "skew", skew), GET(M, "kurt", kurt),
+      {"median", m_ms_median}, {"quantile", m_ms_quantile}, {nullptr, nullptr}};
   def_obj<M>(L, mstats);
   const luaL_Reg quantile[] = {{"push", m_quant_push},
                                {"get", m_quant_get},

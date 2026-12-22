@@ -15,6 +15,9 @@ end
 local cases = {
   {"stats",            function() return sig.stats() end, 200000},
   {"mstats n=64",      function() return sig.mstats{n = 64} end, 200000},
+  {"stats n=64",       function() return sig.stats{n = 64} end, 200000},
+  {"mstats n=4096",    function() return sig.mstats{n = 4096} end, 100000},
+  {"stats n=4096",     function() return sig.stats{n = 4096} end, 100000},
   {"ewma",             function() return sig.ewma{alpha = 0.1} end, 200000},
   {"butter lp o4",     function() return sig.butter{type = "lp", order = 4, fc = 10, fs = 100} end, 200000},
   {"fir n=63",         function() return sig.fir{type = "lp", n = 63, fc = 10, fs = 100} end, 200000},
